@@ -102,7 +102,7 @@ local ctx = {
 		deathCFrame = nil,
 		isInternalAlert = false,
 		updGameStateFn = nil,
-		escapeIndices = nil,
+		escapeIndices = {},
 		challengePlan = {},
 		playerCoins = 0,
 		playerGems = 0,
@@ -193,10 +193,9 @@ end
 
 ctx.isBoostTriggerEnabled = function(triggerName)
 	if not ctx.opt.boostEngineEnabled then return false end
-	if type(ctx.opt.boostTriggers) == "table" then
-		return ctx.opt.boostTriggers[triggerName] == true
-	end
-	return false
+	local triggers = ctx.opt.boostTriggers
+	if type(triggers) ~= "table" then return false end
+	return triggers[triggerName] == true
 end
 
 ctx.checkAndTriggerBoost = function(cause)
@@ -237,7 +236,7 @@ end
 ctx.verifyIntegrity()
 
 -- ==============================================================================
--- [CAPABILITY-SAFE SERVICE & CONTEXT HELPERS]
+-- [CAPABILITY-SAFE SERVICE & CURRENCY RETRIEVAL HELPERS]
 -- ==============================================================================
 ctx.gt = function(n)
 	local ok, svc = pcall(function()
@@ -259,9 +258,17 @@ local LP = Plr and Plr.LocalPlayer or nil
 ctx.getCoins = function()
 	if ctx.cache.playerCoins and ctx.cache.playerCoins > 0 then return ctx.cache.playerCoins end
 	if LP then
+		local cAttr = LP:GetAttribute("Coins") or LP:GetAttribute("coins") or LP:GetAttribute("Coin")
+		if cAttr and tonumber(cAttr) then
+			ctx.cache.playerCoins = tonumber(cAttr)
+			return ctx.cache.playerCoins
+		end
 		local ls = LP:FindFirstChild("leaderstats")
-		local c = ls and (ls:FindFirstChild("Coins") or ls:FindFirstChild("Coin"))
-		if c then return c.Value end
+		local c = ls and (ls:FindFirstChild("Coins") or ls:FindFirstChild("Coin") or ls:FindFirstChild("coins"))
+		if c and c.Value then
+			ctx.cache.playerCoins = tonumber(c.Value) or 0
+			return ctx.cache.playerCoins
+		end
 	end
 	return ctx.cache.playerCoins or 0
 end
@@ -269,9 +276,34 @@ end
 ctx.getGems = function()
 	if ctx.cache.playerGems and ctx.cache.playerGems > 0 then return ctx.cache.playerGems end
 	if LP then
+		local gAttr = LP:GetAttribute("Gems") or LP:GetAttribute("gems") or LP:GetAttribute("Gem")
+		if gAttr and tonumber(gAttr) then
+			ctx.cache.playerGems = tonumber(gAttr)
+			return ctx.cache.playerGems
+		end
+
 		local ls = LP:FindFirstChild("leaderstats")
-		local g = ls and (ls:FindFirstChild("Gems") or ls:FindFirstChild("Gem"))
-		if g then return g.Value end
+		if ls then
+			local g = ls:FindFirstChild("Gems") or ls:FindFirstChild("gems") or ls:FindFirstChild("Gem")
+			if g and g.Value then
+				ctx.cache.playerGems = tonumber(g.Value) or 0
+				return ctx.cache.playerGems
+			end
+		end
+
+		pcall(function()
+			local gg = LP:FindFirstChild("PlayerGui") and LP.PlayerGui:FindFirstChild("GameGui")
+			if gg then
+				for _, desc in ipairs(gg:GetDescendants()) do
+					if desc:IsA("TextLabel") and (desc.Name:lower():find("gem") or (desc.Parent and desc.Parent.Name:lower():find("gem"))) then
+						local num = tonumber(desc.Text:gsub("%D", ""))
+						if num and num > 0 then
+							ctx.cache.playerGems = num
+						end
+					end
+				end
+			end
+		end)
 	end
 	return ctx.cache.playerGems or 0
 end
@@ -413,6 +445,41 @@ ctx.isIngame = function()
 	return r and r.Position.X > 50 or false
 end
 
+ctx.getIntensity = function()
+	local currentIntensity = 0
+	local nextIntensity = 0
+
+	if ClmEnv and ClmEnv.updGameState and __exec.getupvalue then
+		for i = 1, 50 do
+			local ok, val = pcall(__exec.getupvalue, ClmEnv.updGameState, i)
+			if ok and type(val) == "table" then
+				if val.intensity or val.Intensity or val.boostLevel then
+					currentIntensity = tonumber(val.intensity or val.Intensity or val.boostLevel) or currentIntensity
+				end
+				if val.nextIntensity or val.nextBoost or val.queuedIntensity then
+					nextIntensity = tonumber(val.nextIntensity or val.nextBoost or val.queuedIntensity) or nextIntensity
+				end
+			end
+		end
+	end
+
+	pcall(function()
+		local lobby = Wsp and Wsp:FindFirstChild("Lobby")
+		local gi = lobby and lobby:FindFirstChild("GameInfo")
+		local sg = gi and gi:FindFirstChild("SurfaceGui")
+		local frame = sg and sg:FindFirstChild("Frame")
+		if frame then
+			local intLabel = frame:FindFirstChild("Intensity") or frame:FindFirstChild("Boost")
+			if intLabel and intLabel:IsA("TextLabel") then
+				local num = tonumber(intLabel.Text:match("%d+"))
+				if num then currentIntensity = num end
+			end
+		end
+	end)
+
+	return currentIntensity, nextIntensity
+end
+
 ctx.getPasskey = function()
 	if ctx.cache.passKey then return ctx.cache.passKey end
 
@@ -468,8 +535,9 @@ end
 ctx.runPracticeProtectionFarm = function(deathCF)
 	if ctx.cache.currentlyFarming or ctx.cache.escaped then return end
 	local mp = Wsp and Wsp:FindFirstChild("Multiplayer")
-	local map = mp and (mp:FindFirstChild("Map") or mp:FindFirstChild("NewMap"))
-	if not map then return end
+	if not mp then return end
+	local map = mp:FindFirstChild("Map") or mp:FindFirstChild("NewMap")
+	if not (map and map.Parent) then return end
 
 	ctx.cache.deathCFrame = deathCF
 	ctx.note("Practice Protection Triggered! Executing full farm sequence...", "Warning")
@@ -1096,15 +1164,16 @@ end
 -- [SINGLE-PASS UPVALUE CACHE & ZERO-ALLOCATION NOCLIP]
 -- ==============================================================================
 ctx.cacheGameScriptState = function()
-	if ctx.cache.escapeIndices then return end
+	if type(ctx.cache.escapeIndices) == "table" and #ctx.cache.escapeIndices > 0 then return end
 	ctx.verifyIntegrity()
+	ctx.cache.escapeIndices = {}
 	if not (ClmEnv and ClmEnv.updGameState and __exec.getupvalue) then return end
 	local fn = ClmEnv.updGameState
 	local bools = {}
 	for i = 1, 150 do
 		local ok, name, val = pcall(function() return __exec.getupvalue(fn, i) end)
 		if not ok or not name then break end
-		if type(val) == "boolean" then bools[#bools + 1] = i end
+		if type(val) == "boolean" then table.insert(bools, i) end
 	end
 	ctx.cache.updGameStateFn = fn
 	ctx.cache.escapeIndices = bools
@@ -1204,7 +1273,7 @@ end
 
 ctx.resolveToPart = function(val)
 	if not val then return nil end
-	if typeof(val) == "Instance" then
+	if typeof(val) == "Instance" and val.Parent then
 		if val:IsA("BasePart") then
 			return val
 		elseif val:IsA("Model") then
@@ -1262,21 +1331,32 @@ ctx.getMapDifficulty = function()
 	return ok and res or nil
 end
 
+-- INSTANT 1MS SYNCHRONOUS GEM BOOST BURST (4 FIRES IN 1 C-FRAME = 20 GEMS COST)
 ctx.triggerAutoBoost = function()
 	local currentGems = ctx.getGems()
-	if currentGems < 20 then
+	if currentGems > 0 and currentGems < 20 then
 		ctx.note(string.format("Cannot Auto-Boost: Need 20 gems (Has %d).", currentGems), "Error")
 		ctx.log(string.format("Auto-Boost cancelled: Insufficient gems (%d/20)", currentGems), "BOOST")
 		return
 	end
 
+	local curInt, _ = ctx.getIntensity()
+	if curInt >= 6.0 then
+		ctx.note("Server intensity already at max (6.00). Boost bypassed!", "Info")
+		return
+	end
+
 	if BoostIntensityRemote then
-		for _ = 1, 4 do
-			task.spawn(function() BoostIntensityRemote:FireServer(5) end)
-		end
+		BoostIntensityRemote:FireServer(5)
+		BoostIntensityRemote:FireServer(5)
+		BoostIntensityRemote:FireServer(5)
+		BoostIntensityRemote:FireServer(5)
+
 		ctx.stats.autoBoosts += 1
-		ctx.note("Full Auto-Boost sent (20 gems)!", "Success")
-		ctx.log("Sent full Auto-Boost (20 Gems)", "BOOST")
+		ctx.note("1ms Full Auto-Boost Burst sent (20 gems)!", "Success")
+		ctx.log("Sent instant 1ms Auto-Boost burst (20 Gems)", "BOOST")
+	else
+		ctx.note("BoostIntensity remote not found!", "Error")
 	end
 end
 
@@ -1292,9 +1372,15 @@ if UpdPlayerData then
 	ctx.bind(UpdPlayerData.OnClientEvent:Connect(function(p1)
 		if type(p1) == "table" then
 			if p1.dailyChallenges then ctx.cache.activeChallenges = p1.dailyChallenges end
-			if p1.stats then
-				if p1.stats.coins then ctx.cache.playerCoins = p1.stats.coins end
-				if p1.stats.gems then ctx.cache.playerGems = p1.stats.gems end
+			if p1.gems then ctx.cache.playerGems = tonumber(p1.gems) or ctx.cache.playerGems end
+			if p1.Gems then ctx.cache.playerGems = tonumber(p1.Gems) or ctx.cache.playerGems end
+			if p1.coins then ctx.cache.playerCoins = tonumber(p1.coins) or ctx.cache.playerCoins end
+			if p1.Coins then ctx.cache.playerCoins = tonumber(p1.Coins) or ctx.cache.playerCoins end
+			if type(p1.stats) == "table" then
+				if p1.stats.coins then ctx.cache.playerCoins = tonumber(p1.stats.coins) or ctx.cache.playerCoins end
+				if p1.stats.Coins then ctx.cache.playerCoins = tonumber(p1.stats.Coins) or ctx.cache.playerCoins end
+				if p1.stats.gems then ctx.cache.playerGems = tonumber(p1.stats.gems) or ctx.cache.playerGems end
+				if p1.stats.Gems then ctx.cache.playerGems = tonumber(p1.stats.Gems) or ctx.cache.playerGems end
 			end
 		end
 	end))
@@ -1332,25 +1418,33 @@ ctx.doActiveChallenges = function()
 	ctx.fireChallengeAction("SwimInLava")
 
 	local tgts = ctx.cache.mapTargets
-	for i = 1, #tgts.walls do
-		local obj = tgts.walls[i]
-		if obj and obj.Parent then ctx.fireChallengeAction("Walljumped", obj) end
-	end
-	for i = 1, #tgts.zips do
-		local obj = tgts.zips[i]
-		if obj and obj.Parent then ctx.fireChallengeAction("RideZipline", obj) end
-	end
-	for i = 1, #tgts.slides do
-		local obj = tgts.slides[i]
-		if obj and obj.Parent then
-			local p1 = obj.Position - Vector3.new(10, 0, 0)
-			local p2 = obj.Position + Vector3.new(10, 0, 0)
-			ctx.fireChallengeAction("SlideCheck", p1, p2)
+	if type(tgts.walls) == "table" then
+		for i = 1, #tgts.walls do
+			local obj = tgts.walls[i]
+			if obj and obj.Parent then ctx.fireChallengeAction("Walljumped", obj) end
 		end
 	end
-	for i = 1, #tgts.tanks do
-		local obj = tgts.tanks[i]
-		if obj and obj.Parent then ctx.fireChallengeAction("GetAirBubble", obj) end
+	if type(tgts.zips) == "table" then
+		for i = 1, #tgts.zips do
+			local obj = tgts.zips[i]
+			if obj and obj.Parent then ctx.fireChallengeAction("RideZipline", obj) end
+		end
+	end
+	if type(tgts.slides) == "table" then
+		for i = 1, #tgts.slides do
+			local obj = tgts.slides[i]
+			if obj and obj.Parent then
+				local p1 = obj.Position - Vector3.new(10, 0, 0)
+				local p2 = obj.Position + Vector3.new(10, 0, 0)
+				ctx.fireChallengeAction("SlideCheck", p1, p2)
+			end
+		end
+	end
+	if type(tgts.tanks) == "table" then
+		for i = 1, #tgts.tanks do
+			local obj = tgts.tanks[i]
+			if obj and obj.Parent then ctx.fireChallengeAction("GetAirBubble", obj) end
+		end
 	end
 	ctx.log("Executed active map challenge actions", "CHALLENGE")
 end
@@ -1418,9 +1512,10 @@ ctx.evaluateAndCycleChallenges = function()
 end
 
 -- ==============================================================================
--- [MAIN AUTOFARM ENGINE (60HZ THROTTLED)]
+-- [MAIN AUTOFARM ENGINE (60HZ THROTTLED WITH NO-FLICKER BUTTON PRIORITY)]
 -- ==============================================================================
 ctx.onMapLoad = function(map)
+	if not (map and map.Parent) then return end
 	ctx.verifyIntegrity()
 	ctx.cache.currentlyFarming = true
 	
@@ -1433,7 +1528,6 @@ ctx.onMapLoad = function(map)
 
 	ctx.cache.escaped = false
 	ctx.cache.exitPhaseActive = false
-	local alt = false
 	local escapeTimer = nil
 
 	ctx.cacheGameScriptState()
@@ -1521,7 +1615,6 @@ ctx.onMapLoad = function(map)
 	while Run and Run.Heartbeat:Wait() and ctx.isIngame() and ctx.opt.farmActive and not ctx.cache.escaped and ctx.live do
 		if not ctx.cache.currentlyFarming or ctx.cache.escaped then break end
 
-		-- 60Hz Rate Throttle (Prevents high FPS CPU/physics instability)
 		local now = os.clock()
 		if now - lastLoopTick < TICK_60HZ then continue end
 		lastLoopTick = now
@@ -1535,13 +1628,15 @@ ctx.onMapLoad = function(map)
 		local pressAct = actBtn and not actBtn.Name:lower():find("exit") and not actBtn.Name:lower():find("region")
 		local pressNxt = nxtBtn and not nxtBtn.Name:lower():find("exit") and not nxtBtn.Name:lower():find("region")
 
+		-- STRICT NO-FLICKER TARGET PRIORITY: Stay on CurrentButton until server advances goal
 		local tgt = nil
-		if pressAct and pressNxt then
-			alt = not alt
-			tgt = alt and actBtn or nxtBtn
-		elseif pressAct then tgt = actBtn
-		elseif pressNxt then tgt = nxtBtn
-		else tgt = ctx.getTargetPart() end
+		if pressAct then
+			tgt = actBtn
+		elseif pressNxt then
+			tgt = nxtBtn
+		else
+			tgt = ctx.getTargetPart()
+		end
 
 		if tgt then
 			r.Anchored = false
@@ -1558,8 +1653,7 @@ ctx.onMapLoad = function(map)
 					ctx.cache.lastPressTime = now
 					if pressAct and PressedMapButton then 
 						PressedMapButton:FireServer(CurrentButton or actBtn) 
-					end
-					if pressNxt and PressedMapButton then 
+					elseif pressNxt and PressedMapButton then 
 						PressedMapButton:FireServer(NextGoal or nxtBtn) 
 					end
 				end
@@ -1592,9 +1686,12 @@ ctx.onMapLoad = function(map)
 
 				if now - ctx.cache.lastPressTime >= TICK_60HZ then
 					ctx.cache.lastPressTime = now
-					if ctx.cache.updGameStateFn and __exec.setupvalue then
-						for _, idx in ipairs(ctx.cache.escapeIndices) do
-							pcall(__exec.setupvalue, ctx.cache.updGameStateFn, idx, false)
+					if ctx.cache.updGameStateFn and __exec.setupvalue and type(ctx.cache.escapeIndices) == "table" then
+						for i = 1, #ctx.cache.escapeIndices do
+							local idx = ctx.cache.escapeIndices[i]
+							if idx then
+								pcall(__exec.setupvalue, ctx.cache.updGameStateFn, idx, false)
+							end
 						end
 						local pk = ctx.getPasskey()
 						if pk and SurvivedRemote then
@@ -1843,7 +1940,7 @@ ctx.startBackgroundTasks()
 -- ==============================================================================
 -- [FLUENT UI LIBRARY MOUNTING & REORGANIZED STRUCTURE]
 -- ==============================================================================
-local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
+local Fluent = loadstring(game:HttpGet("https://raw.github.com/tomatotxt/-/ui/fluent"))()
 ctx.Fluent = Fluent
 
 local Window = Fluent:CreateWindow({
@@ -2102,7 +2199,7 @@ local BoostEngineToggle = IntensityBoostSection:AddToggle("boostEngineEnabled", 
 	Default = false,
 	Callback = function(state)
 		ctx.opt.boostEngineEnabled = state
-		pcall(function() ctx.updateBoostEngineMode() end)
+		ctx.updateBoostEngineMode()
 	end
 })
 
