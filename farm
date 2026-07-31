@@ -1815,7 +1815,7 @@ ctx.startBackgroundTasks()
 -- ==============================================================================
 -- [FLUENT UI LIBRARY MOUNTING & REORGANIZED STRUCTURE]
 -- ==============================================================================
-local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
+local Fluent = loadstring(game:HttpGet("https://raw.github.com/tomatotxt/-/ui/fluent"))()
 ctx.Fluent = Fluent
 
 local Window = Fluent:CreateWindow({
