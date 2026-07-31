@@ -2,6 +2,8 @@
 -- [ENVIRONMENT ABSTRACTION & SAFEGUARDS]
 -- Architecture & Refactor Style: ltseverydayyou Context Pattern
 -- ==============================================================================
+local TICK_60HZ = 1 / 60 -- 16.666ms (Strict 60Hz Throttle)
+
 local __exec = (function()
 	local function asFn(v) return type(v) == "function" and v or nil end
 	return {
@@ -115,6 +117,7 @@ local ctx = {
 		mapDatabase = {},
 		currentTargetMap = nil,
 		fullVoteInProgress = false,
+		hasCompletedFullVote = false,
 	},
 	exec = __exec,
 }
@@ -178,6 +181,14 @@ ctx.updateVotingEngineMode = function()
 		ctx.opt.xpVoteActive = true
 		ctx.opt.autoFullVote = true
 	end
+end
+
+ctx.updateBoostEngineMode = function()
+	if not ctx.opt.boostEngineEnabled then
+		ctx.opt.autoBoost = false
+		return
+	end
+	ctx.opt.autoBoost = true
 end
 
 ctx.isBoostTriggerEnabled = function(triggerName)
@@ -464,7 +475,6 @@ ctx.runPracticeProtectionFarm = function(deathCF)
 	ctx.note("Practice Protection Triggered! Executing full farm sequence...", "Warning")
 	ctx.log("Practice Protection executing full map farm sequence", "PRACTICE")
 
-	-- Fire "On Death" Boost Condition
 	ctx.checkAndTriggerBoost("On Death")
 
 	task.spawn(function()
@@ -630,11 +640,19 @@ end
 
 ctx.castInstantFullVote = function(targetMap, startingVoteIndex)
 	if not targetMap or not DoMapVoteRemote then return end
+	if ctx.cache.hasCompletedFullVote or ctx.cache.fullVoteInProgress then return end
+
+	ctx.cache.fullVoteInProgress = true
+	ctx.cache.hasCompletedFullVote = true
+
 	local maxAllowedVotes = ctx.opt.maxVoteCap or 10
 	local baseExtraCost = targetMap.extraVoteCost or 10
 	local startIndex = startingVoteIndex or 1
 
-	if startIndex >= maxAllowedVotes then return end
+	if startIndex >= maxAllowedVotes then
+		ctx.cache.fullVoteInProgress = false
+		return
+	end
 
 	local votesCast = 0
 	for voteIndex = startIndex, maxAllowedVotes - 1 do
@@ -650,14 +668,17 @@ ctx.castInstantFullVote = function(targetMap, startingVoteIndex)
 
 	if votesCast > 0 then
 		ctx.stats.autoFullVotes += 1
-		ctx.log(string.format("Instant Full Vote: Dumped %d votes on %s (Cap: %d)!", votesCast, targetMap.name, maxAllowedVotes), "BOOST")
-		ctx.note(string.format("Full Vote Burst: %d Extra Votes on %s!", votesCast, targetMap.name), "Success")
+		ctx.log(string.format("Instant Full Vote: Dumped %d votes on %s (Cap: %d)", votesCast, targetMap.name, maxAllowedVotes), "BOOST")
+		ctx.note(string.format("Full Vote Burst: Dumped %d votes on %s!", votesCast, targetMap.name), "Success")
 	end
+
+	ctx.cache.fullVoteInProgress = false
 end
 
 ctx.onNewMapVote = function(voteData)
 	ctx.cache.currentTargetMap = nil
 	ctx.cache.fullVoteInProgress = false
+	ctx.cache.hasCompletedFullVote = false
 
 	if not ctx.opt.xpVoteActive or not voteData or not voteData.mapData then return end
 
@@ -725,6 +746,7 @@ end
 
 ctx.triggerAutoFullVote = function(voteData)
 	if not ctx.opt.autoFullVote or not voteData or not voteData.pVotes then return end
+	if ctx.cache.hasCompletedFullVote or ctx.cache.fullVoteInProgress then return end
 
 	local userIdStr = tostring(LP.UserId)
 	local playerVote = voteData.pVotes[userIdStr]
@@ -735,7 +757,7 @@ ctx.triggerAutoFullVote = function(voteData)
 	local currentVotes = playerVote.voteCount
 	local targetCap = ctx.opt.maxVoteCap or 10
 
-	if currentVotes >= targetCap or ctx.cache.fullVoteInProgress then return end
+	if currentVotes >= targetCap then return end
 
 	local targetMap = nil
 	for _, map in ipairs(voteData.mapData) do
@@ -747,10 +769,8 @@ ctx.triggerAutoFullVote = function(voteData)
 
 	if not targetMap then return end
 	ctx.cache.currentTargetMap = targetMap
-	ctx.cache.fullVoteInProgress = true
 
 	ctx.castInstantFullVote(targetMap, currentVotes)
-	ctx.cache.fullVoteInProgress = false
 end
 
 ctx.fetchMapInfo()
@@ -1398,7 +1418,7 @@ ctx.evaluateAndCycleChallenges = function()
 end
 
 -- ==============================================================================
--- [MAIN AUTOFARM ENGINE]
+-- [MAIN AUTOFARM ENGINE (60HZ THROTTLED)]
 -- ==============================================================================
 ctx.onMapLoad = function(map)
 	ctx.verifyIntegrity()
@@ -1488,14 +1508,24 @@ ctx.onMapLoad = function(map)
 		ctx.cache.delayOverride = true
 		ctx.note("Delaying navigation for " .. tostring(ctx.opt.startDelay) .. "s...", "Warning")
 		local remDelay = ctx.opt.startDelay
+		local lastDelayTick = os.clock()
 		while remDelay > 0 and ctx.opt.farmActive and not ctx.cache.escaped and ctx.live do
-			task.wait(0.1)
-			remDelay -= 0.1
+			task.wait(TICK_60HZ)
+			local now = os.clock()
+			remDelay -= (now - lastDelayTick)
+			lastDelayTick = now
 		end
 	end
 
+	local lastLoopTick = os.clock()
 	while Run and Run.Heartbeat:Wait() and ctx.isIngame() and ctx.opt.farmActive and not ctx.cache.escaped and ctx.live do
 		if not ctx.cache.currentlyFarming or ctx.cache.escaped then break end
+
+		-- 60Hz Rate Throttle (Prevents high FPS CPU/physics instability)
+		local now = os.clock()
+		if now - lastLoopTick < TICK_60HZ then continue end
+		lastLoopTick = now
+
 		r, h = ctx.rh(false)
 		if not (r and h) then continue end
 
@@ -1524,8 +1554,7 @@ ctx.onMapLoad = function(map)
 
 			if pressAct or pressNxt then
 				escapeTimer = nil
-				local now = os.clock()
-				if now - ctx.cache.lastPressTime >= 0.0166 then
+				if now - ctx.cache.lastPressTime >= TICK_60HZ then
 					ctx.cache.lastPressTime = now
 					if pressAct and PressedMapButton then 
 						PressedMapButton:FireServer(CurrentButton or actBtn) 
@@ -1561,8 +1590,7 @@ ctx.onMapLoad = function(map)
 					break
 				end
 
-				local now = os.clock()
-				if now - ctx.cache.lastPressTime >= 0.0166 then
+				if now - ctx.cache.lastPressTime >= TICK_60HZ then
 					ctx.cache.lastPressTime = now
 					if ctx.cache.updGameStateFn and __exec.setupvalue then
 						for _, idx in ipairs(ctx.cache.escapeIndices) do
@@ -1815,7 +1843,7 @@ ctx.startBackgroundTasks()
 -- ==============================================================================
 -- [FLUENT UI LIBRARY MOUNTING & REORGANIZED STRUCTURE]
 -- ==============================================================================
-local Fluent = loadstring(game:HttpGet("https://raw.github.com/tomatotxt/-/ui/fluent"))()
+local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
 ctx.Fluent = Fluent
 
 local Window = Fluent:CreateWindow({
@@ -2074,7 +2102,7 @@ local BoostEngineToggle = IntensityBoostSection:AddToggle("boostEngineEnabled", 
 	Default = false,
 	Callback = function(state)
 		ctx.opt.boostEngineEnabled = state
-		ctx.updateBoostEngineMode()
+		pcall(function() ctx.updateBoostEngineMode() end)
 	end
 })
 
