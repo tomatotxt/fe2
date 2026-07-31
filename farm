@@ -1,0 +1,2201 @@
+-- ==============================================================================
+-- [ENVIRONMENT ABSTRACTION & SAFEGUARDS]
+-- Architecture & Refactor Style: ltseverydayyou Context Pattern
+-- ==============================================================================
+local __exec = (function()
+	local function asFn(v) return type(v) == "function" and v or nil end
+	return {
+		getgenv = asFn(getgenv),
+		gethui = asFn(gethui),
+		cloneref = asFn(cloneref),
+		getsenv = asFn(getsenv),
+		getfenv = asFn(getfenv),
+		getconnections = asFn(getconnections) or asFn(get_signal_cons),
+		hookfunction = asFn(hookfunction) or asFn(replaceclosure),
+		hookmetamethod = asFn(hookmetamethod),
+		getnamecallmethod = asFn(getnamecallmethod),
+		checkcaller = asFn(checkcaller),
+		getupvalue = asFn(debug and debug.getupvalue) or asFn(getupvalue),
+		setupvalue = asFn(debug and debug.setupvalue) or asFn(setupvalue),
+		loader = asFn(loadstring) or asFn(load),
+	}
+end)()
+
+if __exec.getconnections then
+	local raw_gc = __exec.getconnections
+	local safe_gc = function(sig)
+		if typeof(sig) ~= "RBXScriptSignal" then return {} end
+		return raw_gc(sig)
+	end
+	getconnections = safe_gc
+	get_signal_cons = safe_gc
+end
+
+-- ==============================================================================
+-- [CONTEXT & ARCHITECTURE SETUP]
+-- ==============================================================================
+local ctx = {
+	live = true,
+	con = {},
+	threads = {},
+	opt = {
+		-- Farming Engine
+		engineEnabled = false,
+		triggerCause = "Round Start (Autofarm)",
+		farmActive = false,
+		escapeOnDeath = false,
+		autoQueue = false,
+		forceLoad = false,
+		playAfterButtons = false,
+		noclipActive = true,
+		godModeActive = false,
+		alertsEnabled = true,
+		targetDifficulty = "Crazy+",
+		enforceDifficulty = false,
+		autoRebirth = false,
+		resetAfterEscape = false,
+		startDelay = 0,
+		resetDelay = 0,
+		-- Challenge Engine
+		challengeEngineEnabled = false,
+		challengeMode = "Smart Completion & Smart Cycling",
+		cycleChallenges = false,
+		autoChallenge = false,
+		-- Voting Engine
+		votingEngineEnabled = false,
+		votingStrategy = "Highest XP Map (Auto-Vote)",
+		xpVoteActive = false,
+		allowCoinUnlock = true,
+		autoFullVote = false,
+		maxVoteCap = 10,
+		-- Boost Engine
+		boostEngineEnabled = false,
+		boostTriggers = { ["Round Start"] = true },
+		autoBoost = false,
+	},
+	stats = {
+		mapsFarmed = 0,
+		escapes = 0,
+		forceLoads = 0,
+		autoRebirths = 0,
+		autoBoosts = 0,
+		lostPages = 0,
+		rescues = 0,
+		challengesCycled = 0,
+		xpVotes = 0,
+		autoFullVotes = 0,
+		logs = {}
+	},
+	cache = {
+		passKey = nil,
+		currentlyFarming = false,
+		currentlyFarmingEscaping = false,
+		escaped = false,
+		exitPhaseActive = false,
+		delayOverride = false,
+		resettingChar = false,
+		resettingForDiff = false,
+		resettingAfterEscape = false,
+		isPracticeProtectionRun = false,
+		deathCFrame = nil,
+		isInternalAlert = false,
+		updGameStateFn = nil,
+		escapeIndices = nil,
+		challengePlan = {},
+		playerCoins = 0,
+		playerGems = 0,
+		activeChallenges = nil,
+		loopTok = 0,
+		farmTok = 0,
+		challengeTok = 0,
+		lastPressTime = 0,
+		chrParts = {},
+		mapTargets = { walls = {}, zips = {}, slides = {}, tanks = {} },
+		seenHits = setmetatable({}, { __mode = "k" }),
+		mapDatabase = {},
+		currentTargetMap = nil,
+		fullVoteInProgress = false,
+	},
+	exec = __exec,
+}
+
+-- Mode Updaters
+ctx.updateEngineMode = function()
+	if not ctx.opt.engineEnabled then
+		ctx.opt.farmActive = false
+		ctx.opt.escapeOnDeath = false
+		return
+	end
+
+	local cause = ctx.opt.triggerCause
+	if cause == "Round Start (Autofarm)" then
+		ctx.opt.farmActive = true
+		ctx.opt.escapeOnDeath = false
+	elseif cause == "On Fatal Damage (Practice Protection)" then
+		ctx.opt.farmActive = false
+		ctx.opt.escapeOnDeath = true
+	elseif cause == "Both (Autofarm + Protection)" then
+		ctx.opt.farmActive = true
+		ctx.opt.escapeOnDeath = true
+	end
+end
+
+ctx.updateChallengeEngineMode = function()
+	if not ctx.opt.challengeEngineEnabled then
+		ctx.opt.autoChallenge = false
+		ctx.opt.cycleChallenges = false
+		return
+	end
+
+	local mode = ctx.opt.challengeMode
+	if mode == "Smart Completion & Smart Cycling" then
+		ctx.opt.autoChallenge = true
+		ctx.opt.cycleChallenges = false
+	elseif mode == "10-Min Blind Cycle Only" then
+		ctx.opt.autoChallenge = false
+		ctx.opt.cycleChallenges = true
+	elseif mode == "Both (Smart Completion + 10-Min Cycle)" then
+		ctx.opt.autoChallenge = true
+		ctx.opt.cycleChallenges = true
+	end
+end
+
+ctx.updateVotingEngineMode = function()
+	if not ctx.opt.votingEngineEnabled then
+		ctx.opt.xpVoteActive = false
+		ctx.opt.autoFullVote = false
+		return
+	end
+
+	local strat = ctx.opt.votingStrategy
+	if strat == "Highest XP Map (Auto-Vote)" then
+		ctx.opt.xpVoteActive = true
+		ctx.opt.autoFullVote = false
+	elseif strat == "Auto Full Vote (Dump Votes)" then
+		ctx.opt.xpVoteActive = false
+		ctx.opt.autoFullVote = true
+	elseif strat == "Highest XP + Full Vote Burst" then
+		ctx.opt.xpVoteActive = true
+		ctx.opt.autoFullVote = true
+	end
+end
+
+ctx.isBoostTriggerEnabled = function(triggerName)
+	if not ctx.opt.boostEngineEnabled then return false end
+	if type(ctx.opt.boostTriggers) == "table" then
+		return ctx.opt.boostTriggers[triggerName] == true
+	end
+	return false
+end
+
+ctx.checkAndTriggerBoost = function(cause)
+	if ctx.isBoostTriggerEnabled(cause) then
+		ctx.triggerAutoBoost()
+	end
+end
+
+ctx.log = function(msg, category)
+	local timestamp = os.date("%X")
+	local entry = string.format("[%s] [%s] %s", timestamp, category or "INFO", tostring(msg))
+	table.insert(ctx.stats.logs, 1, entry)
+	if #ctx.stats.logs > 100 then
+		table.remove(ctx.stats.logs, #ctx.stats.logs)
+	end
+	if ctx.updateDebugUI then ctx.updateDebugUI() end
+end
+
+-- ==============================================================================
+-- [AUTHORSHIP & CREDITS]
+-- ==============================================================================
+local CREATOR_TAG = "tomatotxt on discord"
+local STYLE_CREDIT = "ltseverydayyou"
+local DISCORD_INVITE = "discord.gg/8N2M9fHJqa"
+local MAP_INFO_URL = "https://github.com/tomatotxt/-/raw/_/MapInfo.json"
+
+ctx.verifyIntegrity = function()
+	local hash = 0
+	for i = 1, #CREATOR_TAG do
+		hash += string.byte(CREATOR_TAG, i)
+	end
+	if hash ~= 2041 or CREATOR_TAG ~= "tomatotxt on discord" then
+		ctx.live = false
+		_G.LoopCancel = true
+		error("Unauthorized Modification: Author credits tampered with.")
+	end
+end
+ctx.verifyIntegrity()
+
+-- ==============================================================================
+-- [CAPABILITY-SAFE SERVICE & CONTEXT HELPERS]
+-- ==============================================================================
+ctx.gt = function(n)
+	local ok, svc = pcall(function()
+		return game:GetService(n)
+	end)
+	return ok and svc or nil
+end
+
+local Plr = ctx.gt("Players")
+local Wsp = ctx.gt("Workspace")
+local Rsp = ctx.gt("ReplicatedStorage")
+local Run = ctx.gt("RunService")
+local VUser = ctx.gt("VirtualUser")
+local Http = ctx.gt("HttpService")
+local MP = Wsp and (Wsp:FindFirstChild("Multiplayer") or Wsp:WaitForChild("Multiplayer", 10)) or nil
+local Cam = Wsp and Wsp.CurrentCamera or nil
+local LP = Plr and Plr.LocalPlayer or nil
+
+ctx.getCoins = function()
+	if ctx.cache.playerCoins and ctx.cache.playerCoins > 0 then return ctx.cache.playerCoins end
+	if LP then
+		local ls = LP:FindFirstChild("leaderstats")
+		local c = ls and (ls:FindFirstChild("Coins") or ls:FindFirstChild("Coin"))
+		if c then return c.Value end
+	end
+	return ctx.cache.playerCoins or 0
+end
+
+ctx.getGems = function()
+	if ctx.cache.playerGems and ctx.cache.playerGems > 0 then return ctx.cache.playerGems end
+	if LP then
+		local ls = LP:FindFirstChild("leaderstats")
+		local g = ls and (ls:FindFirstChild("Gems") or ls:FindFirstChild("Gem"))
+		if g then return g.Value end
+	end
+	return ctx.cache.playerGems or 0
+end
+
+ctx.cut = function(c)
+	if c then pcall(function() c:Disconnect() end) end
+end
+
+ctx.pruneCons = function()
+	for i = #ctx.con, 1, -1 do
+		local c = ctx.con[i]
+		if not c or not c.Connected then
+			table.remove(ctx.con, i)
+		end
+	end
+end
+
+ctx.bind = function(c)
+	if c then
+		ctx.con[#ctx.con + 1] = c
+		if #ctx.con % 20 == 0 then ctx.pruneCons() end
+	end
+	return c
+end
+
+ctx.dropThread = function(th)
+	for i = #ctx.threads, 1, -1 do
+		if ctx.threads[i] == th then
+			table.remove(ctx.threads, i)
+			return
+		end
+	end
+end
+
+ctx.spawnLoop = function(fn, ...)
+	local args = table.pack(...)
+	local th
+	th = task.spawn(function()
+		pcall(function() fn(table.unpack(args, 1, args.n)) end)
+		ctx.dropThread(th)
+	end)
+	ctx.threads[#ctx.threads + 1] = th
+	return th
+end
+
+ctx.chr = function(w)
+	if not LP then return nil end
+	local c = LP.Character
+	if c then return c end
+	if w then
+		local ok, res = pcall(function() return LP.CharacterAdded:Wait() end)
+		if ok then return res end
+	end
+	return nil
+end
+
+ctx.rh = function(w)
+	local c = ctx.chr(w)
+	if not c then return nil, nil, nil end
+	local r = c:FindFirstChild("HumanoidRootPart")
+	local h = c:FindFirstChildOfClass("Humanoid")
+	if w then
+		if not r then r = c:WaitForChild("HumanoidRootPart", 10) end
+		if not h then h = c:WaitForChild("Humanoid", 10) end
+	end
+	return r, h, c
+end
+
+ctx.ffc = function(obj, n, rec)
+	if not obj then return nil end
+	local ok, res = pcall(function() return obj:FindFirstChild(n, rec == true) end)
+	if ok then return res end
+	return nil
+end
+
+ctx.descOf = function(obj)
+	if not obj then return {} end
+	local ok, res = pcall(function() return obj:GetDescendants() end)
+	if ok and type(res) == "table" then return res end
+	return {}
+end
+
+ctx.findDescendantNamed = function(parent, targetName)
+	if not parent then return nil end
+	local ok, descs = pcall(function() return parent:GetDescendants() end)
+	if ok and type(descs) == "table" then
+		for i = 1, #descs do
+			local item = descs[i]
+			local ok2, name = pcall(function() return item.Name end)
+			if ok2 and name == targetName then
+				return item
+			end
+		end
+	end
+	return nil
+end
+
+-- ==============================================================================
+-- [REMOTES & PASSKEY RESOLUTION]
+-- ==============================================================================
+local RemFolder = Rsp and Rsp:WaitForChild("Remote", 10) or nil
+local AddedWaiting = RemFolder and RemFolder:WaitForChild("AddedWaiting", 10) or nil
+local AlertRemote = RemFolder and RemFolder:WaitForChild("Alert", 10) or nil
+local PressedMapButton = RemFolder and (RemFolder:FindFirstChild("PressedMapButton") or RemFolder:WaitForChild("PressedMapButton", 10)) or nil
+local UpdGoalLocator = RemFolder and (RemFolder:FindFirstChild("UpdGoalLocator") or RemFolder:WaitForChild("UpdGoalLocator", 10)) or nil
+local SurvivedRemote = RemFolder and (RemFolder:FindFirstChild("Survived") or RemFolder:WaitForChild("Survived", 10)) or nil
+local LoadedMapRemote = RemFolder and RemFolder:FindFirstChild("LoadedMap") or nil
+local UpdPlayerData = RemFolder and (RemFolder:FindFirstChild("UpdPlayerData") or RemFolder:WaitForChild("UpdPlayerData", 10)) or nil
+local BoostIntensityRemote = RemFolder and RemFolder:FindFirstChild("BoostIntensity") or nil
+local CycleRemote = RemFolder and RemFolder:FindFirstChild("CycleNewChallenges") or nil
+local NewMapVote = RemFolder and (RemFolder:FindFirstChild("NewMapVote") or RemFolder:WaitForChild("NewMapVote", 10)) or nil
+local UpdMapVote = RemFolder and (RemFolder:FindFirstChild("UpdMapVote") or RemFolder:WaitForChild("UpdMapVote", 10)) or nil
+
+local ChRemotes = {
+	GetAirBubble = RemFolder and (RemFolder:FindFirstChild("GetAirBubble", true) or ctx.ffc(RemFolder, "GetAirBubble", true)),
+	SwimInLava = RemFolder and (RemFolder:FindFirstChild("SwimInLava", true) or ctx.ffc(RemFolder, "SwimInLava", true)),
+	RegeneratedAir = RemFolder and (RemFolder:FindFirstChild("RegeneratedAir", true) or ctx.ffc(RemFolder, "RegeneratedAir", true)),
+	SlideCheck = RemFolder and (RemFolder:FindFirstChild("SlideCheck", true) or ctx.ffc(RemFolder, "SlideCheck", true)),
+	Walljumped = RemFolder and (RemFolder:FindFirstChild("Walljumped", true) or ctx.ffc(RemFolder, "Walljumped", true)),
+	RideZipline = RemFolder and (RemFolder:FindFirstChild("RideZipline", true) or ctx.ffc(RemFolder, "RideZipline", true)),
+}
+
+local Clm = LP and LP:FindFirstChild("PlayerScripts") and LP.PlayerScripts:WaitForChild("CL_MAIN_GameScript", 10) or nil
+local DoMapVoteRemote = Clm and (Clm:FindFirstChild("DoMapVote") or Clm:WaitForChild("DoMapVote", 10)) or nil
+local ClmEnv = Clm and __exec.getsenv and __exec.getsenv(Clm) or nil
+local rawNativeAlert = ClmEnv and ClmEnv.newAlert or nil
+
+local VoteMapUI = LP and LP:FindFirstChild("PlayerGui") and LP.PlayerGui:WaitForChild("GameGui", 10) and LP.PlayerGui.GameGui:WaitForChild("VoteMap", 10) and LP.PlayerGui.GameGui.VoteMap:FindFirstChild("CL_MapVote") or nil
+
+ctx.isIngame = function()
+	if ctx.cache.delayOverride then return true end
+	if ClmEnv and ClmEnv.updGameState and __exec.getupvalue then
+		local ok, gameState = pcall(__exec.getupvalue, ClmEnv.updGameState, 1)
+		if ok and gameState == "ingame" then
+			return true
+		end
+	end
+	local r = select(1, ctx.rh(false))
+	return r and r.Position.X > 50 or false
+end
+
+ctx.getPasskey = function()
+	if ctx.cache.passKey then return ctx.cache.passKey end
+
+	local reqPassKeyRem = RemFolder and RemFolder:FindFirstChild("ReqPasskey")
+	if reqPassKeyRem then
+		local ok, val = pcall(function() return reqPassKeyRem:InvokeServer() end)
+		if ok and type(val) == "number" then
+			ctx.cache.passKey = -val
+			return ctx.cache.passKey
+		end
+	end
+
+	if ClmEnv and ClmEnv.updGameState and __exec.getupvalue then
+		for i = 1, 50 do
+			local ok, val = pcall(__exec.getupvalue, ClmEnv.updGameState, i)
+			if ok and type(val) == "number" and val > 0 then
+				ctx.cache.passKey = -val
+				return ctx.cache.passKey
+			end
+		end
+	end
+	return nil
+end
+
+ctx.fireLoadedMap = function()
+	local pk = ctx.getPasskey()
+	if ctx.opt.farmActive and pk and LoadedMapRemote then
+		pcall(function() LoadedMapRemote:FireServer(pk) end)
+	end
+end
+
+ctx.hideLoadingUI = function()
+	pcall(function()
+		if LP and LP:FindFirstChild("PlayerGui") then
+			local gg = LP.PlayerGui:FindFirstChild("GameGui")
+			if gg and gg:FindFirstChild("Loading") then
+				gg.Loading.Visible = false
+			end
+		end
+	end)
+end
+
+ctx.enterLiftQueueNow = function()
+	local r = select(1, ctx.rh(false))
+	if r and not ctx.checkState("InLift") and not ctx.isIngame() then
+		if AddedWaiting then AddedWaiting:FireServer() end
+	end
+end
+
+-- ==============================================================================
+-- [PRACTICE PROTECTION MAP FARM ENGINE]
+-- ==============================================================================
+ctx.runPracticeProtectionFarm = function(deathCF)
+	if ctx.cache.currentlyFarming or ctx.cache.escaped then return end
+	local mp = Wsp and Wsp:FindFirstChild("Multiplayer")
+	local map = mp and (mp:FindFirstChild("Map") or mp:FindFirstChild("NewMap"))
+	if not map then return end
+
+	ctx.cache.deathCFrame = deathCF
+	ctx.note("Practice Protection Triggered! Executing full farm sequence...", "Warning")
+	ctx.log("Practice Protection executing full map farm sequence", "PRACTICE")
+
+	-- Fire "On Death" Boost Condition
+	ctx.checkAndTriggerBoost("On Death")
+
+	task.spawn(function()
+		local wasFarming = ctx.opt.farmActive
+		ctx.cache.isPracticeProtectionRun = true
+		ctx.opt.farmActive = true
+		ctx.onMapLoad(map)
+		ctx.opt.farmActive = wasFarming
+		ctx.cache.isPracticeProtectionRun = false
+		ctx.cache.deathCFrame = nil
+	end)
+end
+
+-- ==============================================================================
+-- [ZERO-SIDE-EFFECT PROPERTY INTERCEPTOR (__newindex)]
+-- ==============================================================================
+ctx.initDeathHook = function()
+	local hookMM = __exec.hookmetamethod
+	local checkCaller = __exec.checkcaller or function() return false end
+	if not hookMM then
+		ctx.log("Executor does not support hookmetamethod. Practice Protection disabled.", "WARNING")
+		return
+	end
+
+	local oldNewIndex
+	oldNewIndex = hookMM(game, "__newindex", function(self, property, value)
+		if property == "Health" and ctx.opt.escapeOnDeath and not checkCaller() then
+			local numVal = tonumber(value)
+			if numVal and numVal <= 0 then
+				local ok, isHum = pcall(function() return typeof(self) == "Instance" and self:IsA("Humanoid") end)
+				if ok and isHum and not ctx.cache.resettingChar and ctx.isIngame() and not ctx.cache.escaped then
+					oldNewIndex(self, "Health", 1000)
+					if not ctx.cache.currentlyFarming then
+						local r = select(1, ctx.rh(false))
+						local deathCF = r and r.CFrame or nil
+						ctx.runPracticeProtectionFarm(deathCF)
+					end
+					return
+				end
+			end
+		end
+		return oldNewIndex(self, property, value)
+	end)
+
+	ctx.log("Practice Protection zero-side-effect hook initialized", "SYSTEM")
+end
+
+ctx.initDeathHook()
+
+-- ==============================================================================
+-- [XP AUTO-VOTER ENGINE]
+-- ==============================================================================
+ctx.sanitizeMapName = function(name)
+	if not name then return "" end
+	return string.gsub(string.lower(name), "[%s%p]", "")
+end
+
+ctx.getCompletionXP = function(difficulty)
+	local diff = tonumber(difficulty) or 1
+	if diff >= 6.0 then return 400
+	elseif diff >= 5.0 then return 300
+	elseif diff >= 4.0 then return 200
+	elseif diff >= 3.0 then return 125
+	elseif diff >= 2.0 then return 75
+	else return 50 end
+end
+
+ctx.calculateButtonXP = function(totalButtonsRaw, ratioRaw)
+	local totalButtons = tonumber(totalButtonsRaw)
+	if not totalButtons or not (totalButtons > 0) then return 0, 0, 0 end
+
+	local ratio = tonumber(ratioRaw)
+	local normalButtons, groupButtons = 0, 0
+
+	if ratio == nil then
+		normalButtons = totalButtons
+		groupButtons = 0
+	else
+		groupButtons = totalButtons / (ratio + 1)
+		normalButtons = totalButtons - groupButtons
+	end
+
+	local buttonXP = (normalButtons * 10) + (groupButtons * 20)
+	return math.round(buttonXP), math.round(normalButtons), math.round(groupButtons)
+end
+
+ctx.fetchMapInfo = function()
+	task.spawn(function()
+		ctx.log("Fetching MapInfo.json for XP Voting...", "XP VOTE")
+		local success, response = pcall(function()
+			return game:HttpGet(MAP_INFO_URL)
+		end)
+
+		if not success or not response then
+			ctx.log("Failed to download MapInfo.json from GitHub", "ERROR")
+			return
+		end
+
+		local decodeSuccess, decodedData = pcall(function()
+			return Http:JSONDecode(response)
+		end)
+
+		if not decodeSuccess or type(decodedData) ~= "table" then
+			ctx.log("Failed to parse MapInfo.json data", "ERROR")
+			return
+		end
+
+		local count = 0
+		for _, entry in ipairs(decodedData) do
+			if entry.MapName then
+				local cleanName = ctx.sanitizeMapName(entry.MapName)
+				local buttonXP, normalBtn, groupBtn = ctx.calculateButtonXP(entry.TotalButtons, entry.Ratio)
+
+				ctx.cache.mapDatabase[cleanName] = {
+					rawName = entry.MapName,
+					buttonXP = buttonXP,
+					normalButtons = normalBtn,
+					groupButtons = groupBtn,
+					totalButtons = entry.TotalButtons
+				}
+				count += 1
+			end
+		end
+
+		ctx.log(string.format("Loaded %d maps into XP Database!", count), "XP VOTE")
+		ctx.note(string.format("XP Database Ready (%d maps loaded)", count), "Success")
+	end)
+end
+
+ctx.initVoteScriptHook = function()
+	if not VoteMapUI or not __exec.getsenv or not __exec.hookfunction then return end
+	pcall(function()
+		local scriptEnv = __exec.getsenv(VoteMapUI)
+		if scriptEnv and scriptEnv.updMapVote then
+			local originalUpdMapVote
+			originalUpdMapVote = __exec.hookfunction(scriptEnv.updMapVote, function(voteData, ...)
+				if ctx.cache.currentTargetMap and __exec.setupvalue then
+					pcall(__exec.setupvalue, originalUpdMapVote, 5, ctx.cache.currentTargetMap)
+					pcall(__exec.setupvalue, scriptEnv.updMapVote, 5, ctx.cache.currentTargetMap)
+				end
+
+				local result = originalUpdMapVote(voteData, ...)
+
+				if ctx.cache.currentTargetMap then
+					pcall(function()
+						local windowFrame = VoteMapUI.Parent.Window.Frame
+						windowFrame.ConfirmVote.Text = "Add Extra Vote"
+						windowFrame.ConfirmVote.BackgroundColor3 = Color3.fromRGB(241, 196, 15)
+						windowFrame.ConfirmVote.AutoButtonColor = true
+
+						local mapCard = windowFrame.Content.MainVotes:FindFirstChild(tostring(ctx.cache.currentTargetMap.ID))
+						if mapCard then
+							mapCard.BackgroundColor3 = Color3.fromRGB(241, 219, 128)
+						end
+					end)
+				end
+
+				return result
+			end)
+		end
+	end)
+end
+
+ctx.castInstantFullVote = function(targetMap, startingVoteIndex)
+	if not targetMap or not DoMapVoteRemote then return end
+	local maxAllowedVotes = ctx.opt.maxVoteCap or 10
+	local baseExtraCost = targetMap.extraVoteCost or 10
+	local startIndex = startingVoteIndex or 1
+
+	if startIndex >= maxAllowedVotes then return end
+
+	local votesCast = 0
+	for voteIndex = startIndex, maxAllowedVotes - 1 do
+		local extraCost = math.clamp(baseExtraCost + (voteIndex - 1) * 10, 0, 50)
+		if extraCost > 0 and ctx.getCoins() < extraCost then
+			ctx.note(string.format("Full Vote Stopped: Need %d coins (Has %d).", extraCost, ctx.getCoins()), "Warning")
+			ctx.log(string.format("Auto Full Vote paused: Insufficient coins for vote #%d", voteIndex + 1), "BOOST")
+			break
+		end
+		DoMapVoteRemote:Fire(targetMap.ID, extraCost)
+		votesCast += 1
+	end
+
+	if votesCast > 0 then
+		ctx.stats.autoFullVotes += 1
+		ctx.log(string.format("Instant Full Vote: Dumped %d votes on %s (Cap: %d)!", votesCast, targetMap.name, maxAllowedVotes), "BOOST")
+		ctx.note(string.format("Full Vote Burst: %d Extra Votes on %s!", votesCast, targetMap.name), "Success")
+	end
+end
+
+ctx.onNewMapVote = function(voteData)
+	ctx.cache.currentTargetMap = nil
+	ctx.cache.fullVoteInProgress = false
+
+	if not ctx.opt.xpVoteActive or not voteData or not voteData.mapData then return end
+
+	local bestMap = nil
+	local highestTotalXP = -1
+	local chosenUnlockCost = 0
+
+	for _, map in ipairs(voteData.mapData) do
+		if map.displayMap == true and not map.cooldown then
+			local unlockCost = 0
+			local isEligible = true
+
+			if map.locked then
+				unlockCost = map.unlockCost or 0
+				if not ctx.opt.allowCoinUnlock then
+					isEligible = false
+				elseif unlockCost > 0 and ctx.getCoins() < unlockCost then
+					isEligible = false
+				end
+			end
+
+			if isEligible then
+				local cleanName = ctx.sanitizeMapName(map.name)
+				local meta = ctx.cache.mapDatabase[cleanName]
+
+				local completionXP = ctx.getCompletionXP(map.difficulty)
+				local buttonXP = meta and meta.buttonXP or 0
+				local diffNum = tonumber(map.difficulty) or 1
+				local lostPageXP = (diffNum < 4.0) and 50 or 0
+				local totalXP = completionXP + buttonXP + lostPageXP
+
+				if totalXP > highestTotalXP then
+					highestTotalXP = totalXP
+					bestMap = map
+					chosenUnlockCost = unlockCost
+				end
+			end
+		end
+	end
+
+	if bestMap then
+		ctx.cache.currentTargetMap = bestMap
+
+		if DoMapVoteRemote then
+			DoMapVoteRemote:Fire(bestMap.ID, chosenUnlockCost)
+			ctx.stats.xpVotes += 1
+
+			if chosenUnlockCost > 0 then
+				ctx.note(string.format("XP Voted: %s (%d XP) [Unlocked for %d coins]!", bestMap.name, highestTotalXP, chosenUnlockCost), "Success")
+				ctx.log(string.format("Voted for %s | Max Potential: %d XP | Unlocked for %d Coins", bestMap.name, highestTotalXP, chosenUnlockCost), "XP VOTE")
+			else
+				ctx.note(string.format("XP Voted: %s (%d XP)!", bestMap.name, highestTotalXP), "Success")
+				ctx.log(string.format("Voted for %s | Max Potential: %d XP | Cost: 0 Coins", bestMap.name, highestTotalXP), "XP VOTE")
+			end
+
+			if ctx.opt.autoFullVote then
+				ctx.castInstantFullVote(bestMap, 1)
+			end
+		end
+	else
+		ctx.note("XP Vote: No eligible maps available to vote.", "Warning")
+		ctx.log("No eligible maps found in voting pool", "XP VOTE")
+	end
+end
+
+ctx.triggerAutoFullVote = function(voteData)
+	if not ctx.opt.autoFullVote or not voteData or not voteData.pVotes then return end
+
+	local userIdStr = tostring(LP.UserId)
+	local playerVote = voteData.pVotes[userIdStr]
+
+	if not playerVote or not playerVote.mapID or not (playerVote.voteCount > 0) then return end
+
+	local mapID = playerVote.mapID
+	local currentVotes = playerVote.voteCount
+	local targetCap = ctx.opt.maxVoteCap or 10
+
+	if currentVotes >= targetCap or ctx.cache.fullVoteInProgress then return end
+
+	local targetMap = nil
+	for _, map in ipairs(voteData.mapData) do
+		if map.ID == mapID then
+			targetMap = map
+			break
+		end
+	end
+
+	if not targetMap then return end
+	ctx.cache.currentTargetMap = targetMap
+	ctx.cache.fullVoteInProgress = true
+
+	ctx.castInstantFullVote(targetMap, currentVotes)
+	ctx.cache.fullVoteInProgress = false
+end
+
+ctx.fetchMapInfo()
+ctx.initVoteScriptHook()
+
+-- ==============================================================================
+-- [ALERT SYSTEM & FLUENT NOTIFICATION INTEGRATION]
+-- ==============================================================================
+local Colors = {
+	System  = Color3.fromRGB(200, 200, 200),
+	Success = Color3.fromRGB(0, 255, 127),
+	Warning = Color3.fromRGB(255, 170, 0),
+	Error   = Color3.fromRGB(255, 60, 60),
+	Info    = Color3.fromRGB(0, 220, 255),
+	Item    = Color3.fromRGB(170, 85, 255)
+}
+
+if ClmEnv and rawNativeAlert then
+	ClmEnv.newAlert = function(txt, ...)
+		if not ctx.cache.isInternalAlert then
+			local s = tostring(txt):lower()
+			if (s:find("escape") or s:find("survive") or s:find("drown")) and ctx.cache.exitPhaseActive then
+				ctx.cache.escaped = true
+			end
+		end
+		return rawNativeAlert(txt, ...)
+	end
+end
+
+ctx.note = function(txt, colType)
+	if not ctx.opt.alertsEnabled then return end
+	ctx.verifyIntegrity()
+	local col = Colors[colType] or Colors.System
+	local str = tostring(txt)
+	if rawNativeAlert then
+		ctx.cache.isInternalAlert = true
+		pcall(function() rawNativeAlert(str, col, nil, nil) end)
+		ctx.cache.isInternalAlert = false
+	end
+	if ctx.Fluent then
+		pcall(function()
+			ctx.Fluent:Notify({
+				Title = "FE2 Autofarm",
+				Content = str,
+				Duration = 3
+			})
+		end)
+	end
+	print("[TOMATOTXT] " .. str)
+end
+
+if AlertRemote then
+	ctx.bind(AlertRemote.OnClientEvent:Connect(function(msg)
+		if type(msg) == "string" then
+			local s = msg:lower()
+			if (s:find("escaped") or s:find("survived")) and ctx.cache.exitPhaseActive then
+				ctx.cache.escaped = true
+			end
+		end
+	end))
+end
+
+if LP then
+	ctx.bind(LP.Idled:Connect(function()
+		if VUser then
+			VUser:CaptureController()
+			VUser:ClickButton2(Vector2.zero)
+		end
+	end))
+end
+
+-- ==============================================================================
+-- [FORCE LOAD ENGINE WITH ALERT NOTIFICATION]
+-- ==============================================================================
+ctx.forceFinishLoading = function()
+	pcall(function()
+		local mp = Wsp and Wsp:FindFirstChild("Multiplayer")
+		if mp then
+			local map = mp:FindFirstChild("Map") or mp:FindFirstChild("NewMap")
+			if map and __exec.getconnections and __exec.setupvalue and __exec.getupvalue then
+				for _, con in ipairs(getconnections(map.DescendantAdded)) do
+					if con.Function then
+						for i = 1, 10 do
+							local ok, _, val = pcall(function() return __exec.getupvalue(con.Function, i) end)
+							if ok and type(val) == "number" then
+								pcall(__exec.setupvalue, con.Function, i, 999999)
+							end
+						end
+					end
+				end
+			end
+		end
+	end)
+	ctx.hideLoadingUI()
+end
+
+if ClmEnv and ClmEnv.updGameState and __exec.hookfunction then
+	local origUpdState
+	origUpdState = __exec.hookfunction(ClmEnv.updGameState, function(newState, mapData, mapIndex)
+		if newState == "loading" and ctx.opt.forceLoad then
+			local t0 = os.clock()
+			task.spawn(function()
+				while os.clock() - t0 < 3 do
+					task.wait(0.1)
+					if not ctx.opt.forceLoad then return end
+				end
+				ctx.stats.forceLoads += 1
+				ctx.forceFinishLoading()
+				ctx.note("Force Load Activated (3s Timeout)!", "Warning")
+				ctx.log("3s Load Timeout Reached: Force Loaded Map!", "FORCE LOAD")
+			end)
+		elseif newState == "ingame" then
+			ctx.hideLoadingUI()
+		end
+		return origUpdState(newState, mapData, mapIndex)
+	end)
+
+	if ClmEnv.screenFade then
+		local origFade
+		origFade = __exec.hookfunction(ClmEnv.screenFade, function(...)
+			if ctx.opt.forceLoad then
+				local lgt = ctx.gt("Lighting")
+				if lgt then
+					local fb = lgt:FindFirstChild("Fade_Blur")
+					local fc = lgt:FindFirstChild("Fade_ColorCorrection")
+					if fb then fb.Enabled = false end
+					if fc then fc.Enabled = false end
+				end
+			end
+			return origFade(...)
+		end)
+	end
+end
+
+-- ==============================================================================
+-- [DEBUG LOGS & ANALYTICS UI MODAL]
+-- ==============================================================================
+ctx.uiElements = nil
+
+ctx.initDebugWindow = function()
+	if ctx.uiElements then return ctx.uiElements.mainFrame end
+	local parentContainer = LP and LP:FindFirstChild("PlayerGui") or (game:GetService("CoreGui") or nil)
+	if not parentContainer then return nil end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "FE2_DebugLogGui"
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+	local frame = Instance.new("Frame")
+	frame.Name = "MainFrame"
+	frame.Size = UDim2.new(0, 520, 0, 390)
+	frame.Position = UDim2.new(0.5, -260, 0.5, -195)
+	frame.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
+	frame.BorderSizePixel = 0
+	frame.Visible = false
+	frame.Parent = gui
+
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+	local stroke = Instance.new("UIStroke", frame)
+	stroke.Color = Color3.fromRGB(0, 220, 255)
+	stroke.Thickness = 1.5
+
+	local titleBar = Instance.new("Frame", frame)
+	titleBar.Size = UDim2.new(1, 0, 0, 36)
+	titleBar.BackgroundColor3 = Color3.fromRGB(26, 26, 36)
+	titleBar.BorderSizePixel = 0
+	Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 8)
+
+	local titleLabel = Instance.new("TextLabel", titleBar)
+	titleLabel.Size = UDim2.new(1, -80, 1, 0)
+	titleLabel.Position = UDim2.new(0, 12, 0, 0)
+	titleLabel.Text = "FE2 Autofarm Debug Logs & Verbose Analytics"
+	titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+	titleLabel.Font = Enum.Font.GothamBold
+	titleLabel.TextSize = 13
+	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+	titleLabel.BackgroundTransparency = 1
+
+	local closeBtn = Instance.new("TextButton", titleBar)
+	closeBtn.Size = UDim2.new(0, 30, 0, 26)
+	closeBtn.Position = UDim2.new(1, -34, 0, 5)
+	closeBtn.Text = "X"
+	closeBtn.TextColor3 = Color3.fromRGB(255, 80, 80)
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 14
+	closeBtn.BackgroundColor3 = Color3.fromRGB(36, 36, 48)
+	closeBtn.BorderSizePixel = 0
+	Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 4)
+
+	local dragging, dragStart, startPos
+	titleBar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+		end
+	end)
+	titleBar.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+	local UIS = ctx.gt("UserInputService")
+	if UIS then
+		UIS.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local delta = input.Position - dragStart
+				frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+			end
+		end)
+	end
+
+	closeBtn.MouseButton1Click:Connect(function()
+		frame.Visible = false
+	end)
+
+	local statsFrame = Instance.new("Frame", frame)
+	statsFrame.Size = UDim2.new(1, -20, 0, 105)
+	statsFrame.Position = UDim2.new(0, 10, 0, 44)
+	statsFrame.BackgroundColor3 = Color3.fromRGB(24, 24, 34)
+	statsFrame.BorderSizePixel = 0
+	Instance.new("UICorner", statsFrame).CornerRadius = UDim.new(0, 6)
+
+	local grid = Instance.new("UIGridLayout", statsFrame)
+	grid.CellSize = UDim2.new(0.24, -4, 0.45, -4)
+	grid.CellPadding = UDim2.new(0.01, 2, 0.05, 2)
+	grid.SortOrder = Enum.SortOrder.LayoutOrder
+	grid.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	grid.VerticalAlignment = Enum.VerticalAlignment.Center
+
+	local statLabels = {}
+	local statKeys = {
+		{ name = "Maps Farmed", key = "mapsFarmed", color = Color3.fromRGB(0, 220, 255) },
+		{ name = "Escapes", key = "escapes", color = Color3.fromRGB(0, 255, 127) },
+		{ name = "Force Loads", key = "forceLoads", color = Color3.fromRGB(255, 170, 0) },
+		{ name = "Auto Rebirths", key = "autoRebirths", color = Color3.fromRGB(170, 85, 255) },
+		{ name = "Auto Boosts", key = "autoBoosts", color = Color3.fromRGB(255, 220, 0) },
+		{ name = "XP Votes", key = "xpVotes", color = Color3.fromRGB(241, 196, 15) },
+		{ name = "Full Votes", key = "autoFullVotes", color = Color3.fromRGB(255, 170, 0) },
+		{ name = "Lost Pages", key = "lostPages", color = Color3.fromRGB(255, 100, 200) },
+	}
+
+	for _, item in ipairs(statKeys) do
+		local card = Instance.new("Frame", statsFrame)
+		card.BackgroundColor3 = Color3.fromRGB(32, 32, 44)
+		card.BorderSizePixel = 0
+		Instance.new("UICorner", card).CornerRadius = UDim.new(0, 4)
+
+		local valLbl = Instance.new("TextLabel", card)
+		valLbl.Size = UDim2.new(1, 0, 0.55, 0)
+		valLbl.Text = "0"
+		valLbl.TextColor3 = item.color
+		valLbl.Font = Enum.Font.GothamBold
+		valLbl.TextSize = 15
+		valLbl.BackgroundTransparency = 1
+
+		local titleLbl = Instance.new("TextLabel", card)
+		titleLbl.Size = UDim2.new(1, 0, 0.45, 0)
+		titleLbl.Position = UDim2.new(0, 0, 0.55, 0)
+		titleLbl.Text = item.name
+		titleLbl.TextColor3 = Color3.fromRGB(160, 160, 180)
+		titleLbl.Font = Enum.Font.Gotham
+		titleLbl.TextSize = 10
+		titleLbl.BackgroundTransparency = 1
+
+		statLabels[item.key] = valLbl
+	end
+
+	local logsFrame = Instance.new("ScrollingFrame", frame)
+	logsFrame.Size = UDim2.new(1, -20, 1, -160)
+	logsFrame.Position = UDim2.new(0, 10, 0, 155)
+	logsFrame.BackgroundColor3 = Color3.fromRGB(14, 14, 20)
+	logsFrame.BorderSizePixel = 0
+	logsFrame.ScrollBarThickness = 5
+	logsFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+	logsFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	Instance.new("UICorner", logsFrame).CornerRadius = UDim.new(0, 6)
+
+	local logList = Instance.new("UIListLayout", logsFrame)
+	logList.SortOrder = Enum.SortOrder.LayoutOrder
+	logList.Padding = UDim.new(0, 2)
+
+	gui.Parent = parentContainer
+	ctx.uiElements = { mainFrame = frame, statLabels = statLabels, logsFrame = logsFrame }
+	return frame
+end
+
+ctx.updateDebugUI = function()
+	if not ctx.uiElements then return end
+	for key, label in pairs(ctx.uiElements.statLabels) do
+		if label and ctx.stats[key] then
+			label.Text = tostring(ctx.stats[key])
+		end
+	end
+	local container = ctx.uiElements.logsFrame
+	for _, child in ipairs(container:GetChildren()) do
+		if child:IsA("TextLabel") then child:Destroy() end
+	end
+	for i = 1, math.min(30, #ctx.stats.logs) do
+		local text = ctx.stats.logs[i]
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -10, 0, 18)
+		lbl.Text = "  " .. text
+		lbl.TextColor3 = Color3.fromRGB(200, 220, 240)
+		lbl.Font = Enum.Font.Code
+		lbl.TextSize = 11
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.BackgroundTransparency = 1
+		lbl.Parent = container
+	end
+end
+
+ctx.toggleDebugUI = function()
+	local frame = ctx.initDebugWindow()
+	if frame then
+		frame.Visible = not frame.Visible
+		if frame.Visible then ctx.updateDebugUI() end
+	end
+end
+
+-- ==============================================================================
+-- [SINGLE-PASS UPVALUE CACHE & ZERO-ALLOCATION NOCLIP]
+-- ==============================================================================
+ctx.cacheGameScriptState = function()
+	if ctx.cache.escapeIndices then return end
+	ctx.verifyIntegrity()
+	if not (ClmEnv and ClmEnv.updGameState and __exec.getupvalue) then return end
+	local fn = ClmEnv.updGameState
+	local bools = {}
+	for i = 1, 150 do
+		local ok, name, val = pcall(function() return __exec.getupvalue(fn, i) end)
+		if not ok or not name then break end
+		if type(val) == "boolean" then bools[#bools + 1] = i end
+	end
+	ctx.cache.updGameStateFn = fn
+	ctx.cache.escapeIndices = bools
+end
+
+ctx.safeResetCharacter = function()
+	ctx.cache.resettingChar = true
+	local r, h = ctx.rh(false)
+	if h then pcall(function() h.Health = 0 end) end
+end
+
+ctx.updateChrPartsCache = function(c)
+	ctx.cache.chrParts = {}
+	if not c then return end
+	for _, p in ctx.descOf(c) do
+		if p:IsA("BasePart") then
+			table.insert(ctx.cache.chrParts, p)
+		end
+	end
+end
+
+ctx.setNoclip = function(st)
+	ctx.cut(ctx.cache.noclipConn)
+	ctx.cache.noclipConn = nil
+	if st and ctx.opt.noclipActive and Run then
+		ctx.cache.noclipConn = Run.Stepped:Connect(function()
+			local parts = ctx.cache.chrParts
+			for i = 1, #parts do
+				local p = parts[i]
+				if p and p.Parent and p.CanCollide then
+					p.CanCollide = false
+				end
+			end
+		end)
+		ctx.bind(ctx.cache.noclipConn)
+	else
+		local parts = ctx.cache.chrParts
+		for i = 1, #parts do
+			local p = parts[i]
+			if p and p.Parent then p.CanCollide = true end
+		end
+	end
+end
+
+ctx.checkState = function(flag)
+	ctx.verifyIntegrity()
+	local r = select(1, ctx.rh(false))
+	if not r then return false end
+	if flag == "InLift" then
+		return r.Position.X < 50 and r.Position.Z > 70
+	elseif flag == "InGame" then
+		return ctx.isIngame()
+	end
+	return false
+end
+
+ctx.waitUntilUnanchored = function(r)
+	if not r then return end
+	if ctx.isIngame() and not r.Anchored then return end
+
+	local isUnanchored = false
+	local con1, con2
+
+	con1 = r:GetPropertyChangedSignal("Anchored"):Connect(function()
+		if not r.Anchored then isUnanchored = true end
+	end)
+
+	if LP then
+		con2 = LP:GetAttributeChangedSignal("IsPlaying"):Connect(function()
+			if LP:GetAttribute("IsPlaying") == true then isUnanchored = true end
+		end)
+	end
+
+	local t0 = os.clock()
+	while not isUnanchored and (not ctx.isIngame() or r.Anchored) and ctx.opt.farmActive and ctx.live do
+		task.wait(0.1)
+		if os.clock() - t0 > 8 then break end
+	end
+
+	ctx.cut(con1)
+	ctx.cut(con2)
+end
+
+-- ==============================================================================
+-- [MODEL-AWARE GOAL RESOLVER (PURE UPDGOAL LOCATOR ENGINE)]
+-- ==============================================================================
+local CurrentGoal, CurrentButton, NextGoal = nil, nil, nil
+local DIFFICULTY_RANKS = { ["None"] = 999, ["Easy"] = 1, ["Normal"] = 2, ["Hard"] = 3, ["Insane"] = 4, ["Crazy"] = 5, ["Crazy+"] = 6 }
+
+if UpdGoalLocator then
+	ctx.bind(UpdGoalLocator.OnClientEvent:Connect(function(p1, p2, p3, p4, p5)
+		CurrentGoal = p1
+		CurrentButton = p2
+		NextGoal = p4
+	end))
+end
+
+ctx.resolveToPart = function(val)
+	if not val then return nil end
+	if typeof(val) == "Instance" then
+		if val:IsA("BasePart") then
+			return val
+		elseif val:IsA("Model") then
+			if val.PrimaryPart then return val.PrimaryPart end
+			local head = val:FindFirstChild("ButtonHead") or val:FindFirstChild("Head") or val:FindFirstChildOfClass("BasePart")
+			if head then return head end
+		end
+	elseif type(val) == "table" then
+		for _, item in pairs(val) do
+			local res = ctx.resolveToPart(item)
+			if res then return res end
+		end
+	end
+	return nil
+end
+
+ctx.getTargetPart = function()
+	local goal = CurrentGoal
+	if not goal then return nil end
+
+	if type(goal) == "table" then
+		local best, bestDist = nil, math.huge
+		local r = select(1, ctx.rh(false))
+		for _, p in pairs(goal) do
+			local res = ctx.resolveToPart(p)
+			if res then
+				if r then
+					local dist = (r.Position - res.Position).Magnitude
+					if dist < bestDist then
+						bestDist = dist
+						best = res
+					end
+				else
+					return res
+				end
+			end
+		end
+		return best
+	else
+		return ctx.resolveToPart(goal)
+	end
+end
+
+ctx.getMapDifficulty = function()
+	local ok, res = pcall(function()
+		local lobby = ctx.ffc(Wsp, "Lobby")
+		local gi = ctx.ffc(lobby, "GameInfo")
+		local sg = ctx.ffc(gi, "SurfaceGui")
+		local fr = ctx.ffc(sg, "Frame")
+		local dl = fr and fr:FindFirstChild("Difficulty") and fr.Difficulty:FindFirstChild("Difficulty")
+		if dl then
+			return dl.Text:split(":")[1]:gsub("^%s*(.-)%s*$", "%1")
+		end
+	end)
+	return ok and res or nil
+end
+
+ctx.triggerAutoBoost = function()
+	local currentGems = ctx.getGems()
+	if currentGems < 20 then
+		ctx.note(string.format("Cannot Auto-Boost: Need 20 gems (Has %d).", currentGems), "Error")
+		ctx.log(string.format("Auto-Boost cancelled: Insufficient gems (%d/20)", currentGems), "BOOST")
+		return
+	end
+
+	if BoostIntensityRemote then
+		for _ = 1, 4 do
+			task.spawn(function() BoostIntensityRemote:FireServer(5) end)
+		end
+		ctx.stats.autoBoosts += 1
+		ctx.note("Full Auto-Boost sent (20 gems)!", "Success")
+		ctx.log("Sent full Auto-Boost (20 Gems)", "BOOST")
+	end
+end
+
+-- ==============================================================================
+-- [CHALLENGE ENGINE]
+-- ==============================================================================
+local IMPOSSIBLE_PATTERNS = {
+	"slide under", "walljump", "zipline", "without pressing",
+	"air bubble", "regenerate air", "vote multiple times", "exploding button"
+}
+
+if UpdPlayerData then
+	ctx.bind(UpdPlayerData.OnClientEvent:Connect(function(p1)
+		if type(p1) == "table" then
+			if p1.dailyChallenges then ctx.cache.activeChallenges = p1.dailyChallenges end
+			if p1.stats then
+				if p1.stats.coins then ctx.cache.playerCoins = p1.stats.coins end
+				if p1.stats.gems then ctx.cache.playerGems = p1.stats.gems end
+			end
+		end
+	end))
+end
+
+ctx.fireChallengeAction = function(kind, ...)
+	local rem = ChRemotes[kind]
+	if rem and rem.Parent then
+		pcall(function(...) rem:FireServer(...) end, ...)
+	end
+end
+
+ctx.indexMapChallengeTargets = function(map)
+	ctx.cache.mapTargets = { walls = {}, zips = {}, slides = {}, tanks = {} }
+	if not (map and map.Parent) then return end
+	for _, obj in ctx.descOf(map) do
+		if obj:IsA("BasePart") then
+			if obj:FindFirstChild("_Wall") then
+				table.insert(ctx.cache.mapTargets.walls, obj)
+			elseif obj.Name == "RopeStart" then
+				table.insert(ctx.cache.mapTargets.zips, obj)
+			elseif obj.Name == "SlideBeam" then
+				table.insert(ctx.cache.mapTargets.slides, obj)
+			elseif obj.Name == "AirTank" or (obj.Parent and obj.Parent.Name == "AirTank") then
+				table.insert(ctx.cache.mapTargets.tanks, obj)
+			end
+		end
+	end
+end
+
+ctx.doActiveChallenges = function()
+	if not (ctx.opt.autoChallenge and ctx.isIngame()) then return end
+
+	ctx.fireChallengeAction("RegeneratedAir", 9999)
+	ctx.fireChallengeAction("SwimInLava")
+
+	local tgts = ctx.cache.mapTargets
+	for i = 1, #tgts.walls do
+		local obj = tgts.walls[i]
+		if obj and obj.Parent then ctx.fireChallengeAction("Walljumped", obj) end
+	end
+	for i = 1, #tgts.zips do
+		local obj = tgts.zips[i]
+		if obj and obj.Parent then ctx.fireChallengeAction("RideZipline", obj) end
+	end
+	for i = 1, #tgts.slides do
+		local obj = tgts.slides[i]
+		if obj and obj.Parent then
+			local p1 = obj.Position - Vector3.new(10, 0, 0)
+			local p2 = obj.Position + Vector3.new(10, 0, 0)
+			ctx.fireChallengeAction("SlideCheck", p1, p2)
+		end
+	end
+	for i = 1, #tgts.tanks do
+		local obj = tgts.tanks[i]
+		if obj and obj.Parent then ctx.fireChallengeAction("GetAirBubble", obj) end
+	end
+	ctx.log("Executed active map challenge actions", "CHALLENGE")
+end
+
+ctx.evaluateAndCycleChallenges = function()
+	if not ctx.opt.autoChallenge or not ctx.cache.activeChallenges then return end
+	local chData = ctx.cache.activeChallenges
+	local stdList = chData.standard or {}
+	local mstList = chData.master or {}
+
+	local incStd, incMst = {}, {}
+	local isPrem = LP and (LP.MembershipType == Enum.MembershipType.Premium or (pcall(function() return LP.HasRobloxSubscription end) and LP.HasRobloxSubscription == true))
+
+	for _, c in pairs(stdList) do
+		if c.completed ~= true and (c.amtCurrent or 0) < (c.amtRequired or 1) then incStd[#incStd + 1] = c end
+	end
+	for _, c in pairs(mstList) do
+		if c.completed ~= true and (c.amtCurrent or 0) < (c.amtRequired or 1) then incMst[#incMst + 1] = c end
+	end
+
+	local totalInc = #incStd + #incMst
+	if totalInc == 0 then return end
+
+	local stdImp = 0
+	for _, c in ipairs(incStd) do
+		local desc = tostring(c.desc or ""):lower()
+		local imp = (c.isPremium == true and not isPrem)
+		if not imp then
+			for _, pat in ipairs(IMPOSSIBLE_PATTERNS) do
+				if desc:find(pat) then imp = true; break end
+			end
+		end
+		if imp then stdImp += 1 end
+	end
+	local allStdImp = (#incStd > 0) and (stdImp == #incStd)
+
+	local mstImp = 0
+	for _, c in ipairs(incMst) do
+		local desc = tostring(c.desc or ""):lower()
+		local imp = (c.isPremium == true and not isPrem)
+		if not imp then
+			for _, pat in ipairs(IMPOSSIBLE_PATTERNS) do
+				if desc:find(pat) then imp = true; break end
+			end
+			if not imp and desc:find("standard challenges") and (allStdImp or #incStd == 0) then imp = true end
+		end
+		if imp then mstImp += 1 end
+	end
+
+	if (stdImp + mstImp) == totalInc then
+		if ctx.getCoins() >= 50 then
+			if CycleRemote then
+				pcall(function()
+					CycleRemote:FireServer()
+					ctx.stats.challengesCycled += 1
+					ctx.note("Challenges impossible/deadlocked. Cycled!", "Warning")
+					ctx.log("Cycled daily challenges (50 coins)", "CHALLENGE")
+				end)
+			end
+		else
+			ctx.note(string.format("Cannot cycle challenges: Need 50 coins (Has %d).", ctx.getCoins()), "Error")
+			ctx.log(string.format("Challenge cycle skipped due to insufficient coins (%d/50)", ctx.getCoins()), "CHALLENGE")
+		end
+	end
+end
+
+-- ==============================================================================
+-- [MAIN AUTOFARM ENGINE]
+-- ==============================================================================
+ctx.onMapLoad = function(map)
+	ctx.verifyIntegrity()
+	ctx.cache.currentlyFarming = true
+	
+	if CurrentGoal or CurrentButton then
+		local checkPart = ctx.resolveToPart(CurrentGoal or CurrentButton)
+		if not (checkPart and checkPart:IsDescendantOf(Wsp)) then
+			CurrentGoal, CurrentButton, NextGoal = nil, nil, nil
+		end
+	end
+
+	ctx.cache.escaped = false
+	ctx.cache.exitPhaseActive = false
+	local alt = false
+	local escapeTimer = nil
+
+	ctx.cacheGameScriptState()
+	ctx.indexMapChallengeTargets(map)
+
+	local settings = map:FindFirstChild("Settings") or map:WaitForChild("Settings", 3)
+	local mapName = settings and settings:GetAttribute("MapName") or map.Name
+	if mapName then 
+		ctx.note("Map Detected: " .. mapName .. ". Loading farm!", "Info") 
+		ctx.log("Map Detected: " .. mapName, "AUTOFARM")
+	end
+
+	if ctx.opt.enforceDifficulty then
+		local mapDiff = ctx.getMapDifficulty()
+		local curRank = DIFFICULTY_RANKS[mapDiff] or 0
+		local tgtRank = DIFFICULTY_RANKS[ctx.opt.targetDifficulty] or 999
+		if curRank > tgtRank then
+			ctx.note("Map too difficult (" .. tostring(mapDiff) .. "). Skipping...", "Error")
+			ctx.log("Skipping map due to difficulty: " .. tostring(mapDiff), "DIFFICULTY")
+			ctx.cache.resettingForDiff = true
+			ctx.safeResetCharacter()
+			ctx.cache.currentlyFarming = false
+			return
+		end
+	end
+
+	ctx.fireLoadedMap()
+	ctx.hideLoadingUI()
+
+	if not ctx.isIngame() then ctx.note("Waiting for match start...", "Warning") end
+
+	local r, h = ctx.rh(true)
+	ctx.waitUntilUnanchored(r)
+	ctx.hideLoadingUI()
+
+	local spawnCF = r and r.CFrame or nil
+	local spawnCamCF = Cam and Cam.CFrame or nil
+
+	local lostPage = ctx.findDescendantNamed(map, "_LostPage")
+	if lostPage and lostPage:IsA("BasePart") and r and r.Parent then
+		r.CFrame = CFrame.new(lostPage.Position)
+		Run.Heartbeat:Wait()
+		if spawnCF and r and r.Parent then r.CFrame = spawnCF end
+		ctx.stats.lostPages += 1
+		ctx.note("Hidden Page Acquired.", "Item")
+		ctx.log("Acquired Lost Page", "ITEM")
+	end
+
+	local rescue = ctx.findDescendantNamed(map, "_Rescue")
+	if rescue and r and r.Parent then
+		local contact = rescue:IsA("BasePart") and rescue or (rescue:FindFirstChild("Contact") or rescue:FindFirstChildOfClass("BasePart"))
+		if contact and contact:IsA("BasePart") then
+			r.CFrame = CFrame.new(contact.Position)
+			Run.Heartbeat:Wait()
+			if spawnCF and r and r.Parent then r.CFrame = spawnCF end
+			ctx.stats.rescues += 1
+			ctx.note("Survivor Rescued.", "Item")
+			ctx.log("Rescued Survivor NPC", "ITEM")
+		end
+	end
+
+	ctx.setNoclip(true)
+	ctx.stats.mapsFarmed += 1
+	ctx.note("Farming started! Navigating targets.", "Success")
+	ctx.log("Navigation loop initiated", "AUTOFARM")
+
+	if ctx.opt.startDelay > 0 then
+		if r then
+			r.CFrame = CFrame.new(-25, -144, 139)
+			r.AssemblyLinearVelocity = Vector3.zero
+		end
+		ctx.cache.delayOverride = true
+		ctx.note("Delaying navigation for " .. tostring(ctx.opt.startDelay) .. "s...", "Warning")
+		local remDelay = ctx.opt.startDelay
+		while remDelay > 0 and ctx.opt.farmActive and not ctx.cache.escaped and ctx.live do
+			task.wait(0.1)
+			remDelay -= 0.1
+		end
+	end
+
+	while Run and Run.Heartbeat:Wait() and ctx.isIngame() and ctx.opt.farmActive and not ctx.cache.escaped and ctx.live do
+		if not ctx.cache.currentlyFarming or ctx.cache.escaped then break end
+		r, h = ctx.rh(false)
+		if not (r and h) then continue end
+
+		local actBtn = ctx.resolveToPart(CurrentButton)
+		local nxtBtn = ctx.resolveToPart(NextGoal)
+
+		local pressAct = actBtn and not actBtn.Name:lower():find("exit") and not actBtn.Name:lower():find("region")
+		local pressNxt = nxtBtn and not nxtBtn.Name:lower():find("exit") and not nxtBtn.Name:lower():find("region")
+
+		local tgt = nil
+		if pressAct and pressNxt then
+			alt = not alt
+			tgt = alt and actBtn or nxtBtn
+		elseif pressAct then tgt = actBtn
+		elseif pressNxt then tgt = nxtBtn
+		else tgt = ctx.getTargetPart() end
+
+		if tgt then
+			r.Anchored = false
+			if Cam and Cam.CameraSubject ~= h then Cam.CameraSubject = h end
+			if ctx.cache.escaped then break end
+
+			r.CFrame = CFrame.new(tgt.Position)
+			r.AssemblyLinearVelocity = Vector3.zero
+			ctx.cache.delayOverride = false
+
+			if pressAct or pressNxt then
+				escapeTimer = nil
+				local now = os.clock()
+				if now - ctx.cache.lastPressTime >= 0.0166 then
+					ctx.cache.lastPressTime = now
+					if pressAct and PressedMapButton then 
+						PressedMapButton:FireServer(CurrentButton or actBtn) 
+					end
+					if pressNxt and PressedMapButton then 
+						PressedMapButton:FireServer(NextGoal or nxtBtn) 
+					end
+				end
+			else
+				if ctx.opt.playAfterButtons then
+					ctx.note("All buttons pressed! Teleporting to spawn...", "Success")
+					ctx.log("Pressed all map buttons cleanly", "AUTOFARM")
+					if r and spawnCF then
+						r.CFrame = spawnCF
+						r.AssemblyLinearVelocity = Vector3.zero
+					end
+					if Cam and spawnCamCF then
+						Cam.CameraType = Enum.CameraType.Custom
+						Cam.CameraSubject = h
+						Cam.CFrame = spawnCamCF
+					end
+					ctx.setNoclip(false)
+					ctx.cache.currentlyFarming = false
+					break
+				end
+
+				ctx.cache.exitPhaseActive = true
+				if not escapeTimer then escapeTimer = os.time()
+				elseif os.time() - escapeTimer > 10 then
+					ctx.note("Escape timeout! Force resetting...", "Error")
+					ctx.log("Escape phase timeout exceeded", "ERROR")
+					ctx.safeResetCharacter()
+					break
+				end
+
+				local now = os.clock()
+				if now - ctx.cache.lastPressTime >= 0.0166 then
+					ctx.cache.lastPressTime = now
+					if ctx.cache.updGameStateFn and __exec.setupvalue then
+						for _, idx in ipairs(ctx.cache.escapeIndices) do
+							pcall(__exec.setupvalue, ctx.cache.updGameStateFn, idx, false)
+						end
+						local pk = ctx.getPasskey()
+						if pk and SurvivedRemote then
+							SurvivedRemote:FireServer(pk, 100)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	ctx.setNoclip(false)
+
+	if ctx.cache.escaped then
+		ctx.stats.escapes += 1
+		ctx.log("Escaped map successfully!", "ESCAPE")
+
+		-- PRACTICE PROTECTION SPECIAL CASE: Always reset character on escape
+		local forceReset = ctx.opt.resetAfterEscape or ctx.cache.isPracticeProtectionRun
+
+		if r then
+			if ctx.cache.isPracticeProtectionRun and ctx.cache.deathCFrame then
+				r.CFrame = ctx.cache.deathCFrame
+				r.AssemblyLinearVelocity = Vector3.zero
+				ctx.note("Escaped successfully! Teleported to death spot before reset...", "Success")
+			elseif forceReset then
+				if spawnCF then r.CFrame = spawnCF end
+				r.AssemblyLinearVelocity = Vector3.zero
+				ctx.note("Escaped successfully! Resetting soon...", "Success")
+			else
+				r.CFrame = CFrame.new(-25, -144, 139)
+				r.AssemblyLinearVelocity = Vector3.zero
+				ctx.note("Escaped successfully!", "Success")
+			end
+		end
+
+		-- Fire "On Escape" Boost Condition
+		ctx.checkAndTriggerBoost("On Escape")
+
+		if ctx.opt.autoRebirth then
+			local rebirthRemote = RemFolder and RemFolder:FindFirstChild("ReqRebirth", true)
+			local pk = ctx.getPasskey()
+			if rebirthRemote and pk then
+				pcall(function()
+					rebirthRemote:FireServer(pk)
+					ctx.stats.autoRebirths += 1
+					ctx.note("Auto Rebirth request sent successfully!", "Success")
+					ctx.log("Executed Auto Rebirth", "REBIRTH")
+				end)
+				task.wait(0.5)
+			else
+				ctx.note("Auto Rebirth Failed: Passkey or Rebirth Remote missing.", "Error")
+				ctx.log("Auto Rebirth Failed: Passkey/Remote missing", "ERROR")
+			end
+		end
+
+		if forceReset then
+			ctx.cache.resettingAfterEscape = true
+			task.wait(ctx.opt.resetDelay or 0)
+			ctx.safeResetCharacter()
+		end
+	else
+		if not ctx.opt.playAfterButtons then ctx.note("Map beat or terminated.", "Info") end
+	end
+
+	ctx.note("Waiting in lobby for next round...", "System")
+	ctx.cache.exitPhaseActive = false
+	ctx.cache.delayOverride = false
+	ctx.cache.currentlyFarming = false
+end
+
+-- ==============================================================================
+-- [BACKGROUND LOOPS & LISTENERS]
+-- ==============================================================================
+ctx.startBackgroundTasks = function()
+	if MP then
+		ctx.bind(MP.ChildAdded:Connect(function(newMap)
+			newMap:GetPropertyChangedSignal("Name"):Wait()
+			
+			-- RESET ROUND STATE FLAGS ON NEW MAP LOAD
+			ctx.cache.escaped = false
+			ctx.cache.exitPhaseActive = false
+			ctx.cache.currentlyFarming = false
+			ctx.cache.isPracticeProtectionRun = false
+			ctx.cache.deathCFrame = nil
+
+			ctx.fireLoadedMap()
+
+			-- Fire "Round Start" Boost Condition
+			ctx.checkAndTriggerBoost("Round Start")
+
+			if ctx.opt.farmActive then
+				ctx.onMapLoad(newMap)
+			end
+		end))
+	end
+
+	if NewMapVote then
+		ctx.bind(NewMapVote.OnClientEvent:Connect(ctx.onNewMapVote))
+	end
+
+	if UpdMapVote then
+		ctx.bind(UpdMapVote.OnClientEvent:Connect(function(voteData)
+			if ctx.opt.autoFullVote then
+				ctx.triggerAutoFullVote(voteData)
+			end
+		end))
+	end
+
+	-- STANDALONE AUTO QUEUE LOOP
+	ctx.spawnLoop(function()
+		while ctx.live do
+			task.wait(1)
+			ctx.verifyIntegrity()
+			local r = select(1, ctx.rh(false))
+			if r and not ctx.checkState("InLift") and not ctx.isIngame() and (ctx.opt.autoQueue or ctx.opt.farmActive) then
+				if AddedWaiting then AddedWaiting:FireServer() end
+			end
+		end
+	end)
+
+	-- PLAYER IDLE BOOST MONITOR LOOP (>1s Stationary)
+	ctx.spawnLoop(function()
+		local idleTime = 0
+		local hasBoostedThisIdle = false
+
+		while ctx.live do
+			task.wait(0.2)
+			if ctx.isIngame() and ctx.isBoostTriggerEnabled("Player Idle (>1s)") then
+				local r = select(1, ctx.rh(false))
+				if r then
+					local speed = r.AssemblyLinearVelocity.Magnitude
+					if speed < 0.2 then
+						idleTime += 0.2
+						if idleTime >= 1.0 and not hasBoostedThisIdle then
+							hasBoostedThisIdle = true
+							ctx.triggerAutoBoost()
+						end
+					else
+						idleTime = 0
+						hasBoostedThisIdle = false
+					end
+				end
+			else
+				idleTime = 0
+				hasBoostedThisIdle = false
+			end
+		end
+	end)
+
+	ctx.spawnLoop(function()
+		local lastCycle = 0
+		while ctx.live do
+			task.wait(1.5)
+			if ctx.opt.autoChallenge then
+				ctx.doActiveChallenges()
+				ctx.evaluateAndCycleChallenges()
+			end
+			if ctx.opt.cycleChallenges then
+				local now = os.time()
+				if now - lastCycle >= 600 then
+					if ctx.getCoins() >= 50 then
+						if CycleRemote then
+							pcall(function() 
+								CycleRemote:FireServer()
+								ctx.stats.challengesCycled += 1
+								ctx.log("Executed 10-Min Blind Challenge Cycle (50 coins)", "CHALLENGE")
+							end)
+							ctx.note("10-Min Challenge Blind Cycle executed.", "Success")
+						end
+					else
+						ctx.note(string.format("10-Min Cycle skipped: Need 50 coins (Has %d).", ctx.getCoins()), "Error")
+						ctx.log("10-Min Challenge Cycle skipped due to insufficient coins", "CHALLENGE")
+					end
+					lastCycle = now
+				end
+			end
+		end
+	end)
+
+	local hookGod = function(c)
+		if not c then return end
+		ctx.updateChrPartsCache(c)
+
+		ctx.bind(c.DescendantAdded:Connect(function(p)
+			if p:IsA("BasePart") then table.insert(ctx.cache.chrParts, p) end
+		end))
+		ctx.bind(c.DescendantRemoving:Connect(function(p)
+			for i = #ctx.cache.chrParts, 1, -1 do
+				if ctx.cache.chrParts[i] == p then
+					table.remove(ctx.cache.chrParts, i)
+					break
+				end
+			end
+		end))
+
+		local h = c:WaitForChild("Humanoid", 10)
+		if h then
+			ctx.bind(h:GetPropertyChangedSignal("Health"):Connect(function()
+				if not ctx.cache.resettingChar then
+					if ctx.opt.godModeActive and h.Health < 1000 then
+						h.Health = 1000
+					end
+					-- Practice Protection Active Fallback Listener
+					if ctx.opt.escapeOnDeath and h.Health < 100 and ctx.isIngame() and not ctx.cache.escaped then
+						h.Health = 1000
+						if not ctx.cache.currentlyFarming then
+							local r = select(1, ctx.rh(false))
+							local deathCF = r and r.CFrame or nil
+							ctx.runPracticeProtectionFarm(deathCF)
+						end
+					end
+				end
+			end))
+		end
+	end
+
+	if LP then
+		ctx.bind(LP.CharacterAdded:Connect(function(c)
+			ctx.cache.resettingChar = false
+
+			if (ctx.cache.resettingAfterEscape or ctx.cache.resettingForDiff or ctx.opt.resetAfterEscape or ctx.opt.autoQueue) then
+				ctx.spawnLoop(function()
+					local r = c:FindFirstChild("HumanoidRootPart") or c:WaitForChild("HumanoidRootPart", 10)
+					if r then
+						if ctx.opt.autoQueue or ctx.opt.farmActive then
+							r.CFrame = CFrame.new(-25, -144, 139)
+							r.AssemblyLinearVelocity = Vector3.zero
+							if AddedWaiting then AddedWaiting:FireServer() end
+							ctx.note("Stealth parked & re-entered lift queue.", "Success")
+						end
+					end
+					ctx.cache.resettingAfterEscape = false
+					ctx.cache.resettingForDiff = false
+				end)
+			end
+
+			hookGod(c)
+		end))
+		if LP.Character then hookGod(LP.Character) end
+	end
+end
+
+ctx.startBackgroundTasks()
+
+-- ==============================================================================
+-- [FLUENT UI LIBRARY MOUNTING & REORGANIZED STRUCTURE]
+-- ==============================================================================
+local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
+ctx.Fluent = Fluent
+
+local Window = Fluent:CreateWindow({
+	Title = "FE2 Autofarm",
+	SubTitle = "by tomatotxt",
+	TabWidth = 160,
+	Size = UDim2.fromOffset(580, 460),
+	Theme = "Dark",
+	Acrylic = true,
+	MinimizeKey = Enum.KeyCode.LeftControl
+})
+
+local Tabs = {
+	Autofarm = Window:AddTab({ Title = "Autofarm", Icon = "lucide-play" }),
+	Map = Window:AddTab({ Title = "Map / Challenges", Icon = "lucide-map" }),
+	BoostVote = Window:AddTab({ Title = "Boosts / Votes", Icon = "lucide-zap" }),
+	Extras = Window:AddTab({ Title = "Extras", Icon = "lucide-terminal" }),
+	Credits = Window:AddTab({ Title = "Credits", Icon = "lucide-user" })
+}
+
+-- ------------------------------------------------------------------------------
+-- Tab 1: Farming & Protection Engine
+-- ------------------------------------------------------------------------------
+local EngineSection = Tabs.Autofarm:AddSection("Farming & Protection Engine")
+
+local AutomationEngineToggle = EngineSection:AddToggle("engineEnabled", {
+	Title = "Automation Engine",
+	Description = "Master switch for map automation",
+	Default = false,
+	Callback = function(state)
+		ctx.opt.engineEnabled = state
+		ctx.updateEngineMode()
+		if state and (ctx.opt.farmActive or ctx.opt.autoQueue) then
+			task.spawn(ctx.enterLiftQueueNow)
+		end
+	end
+})
+
+local TriggerCauseDropdown = EngineSection:AddDropdown("triggerCause", {
+	Title = "Trigger Cause",
+	Description = "When should map automation activate",
+	Values = {
+		"Round Start (Autofarm)",
+		"On Fatal Damage (Practice Protection)",
+		"Both (Autofarm + Protection)"
+	},
+	Default = "Round Start (Autofarm)",
+	Callback = function(v)
+		ctx.opt.triggerCause = v
+		ctx.updateEngineMode()
+	end
+})
+
+local CompletionModeDropdown = EngineSection:AddDropdown("completionMode", {
+	Title = "Completion Behavior",
+	Description = "Action after pressing all buttons",
+	Values = {
+		"Escape & Win",
+		"Teleport to Spawn (No Escape)"
+	},
+	Default = "Escape & Win",
+	Callback = function(v)
+		ctx.opt.playAfterButtons = (v == "Teleport to Spawn (No Escape)")
+	end
+})
+
+local SafeguardsSection = Tabs.Autofarm:AddSection("Character & Post-Round Safeguards")
+
+local AutoQueueToggle = SafeguardsSection:AddToggle("autoQueue", {
+	Title = "Auto Queue",
+	Description = "Automatically enters the lift queue between rounds",
+	Default = false,
+	Callback = function(state)
+		ctx.opt.autoQueue = state
+		if state then
+			task.spawn(ctx.enterLiftQueueNow)
+		end
+	end
+})
+
+local AutoRebirthToggle = SafeguardsSection:AddToggle("autoRebirth", {
+	Title = "Auto Rebirth",
+	Description = "Automatically rebirths after escaping",
+	Default = false,
+	Callback = function(state)
+		ctx.opt.autoRebirth = state
+	end
+})
+
+local ResetAfterEscapeToggle = SafeguardsSection:AddToggle("resetAfterEscape", {
+	Title = "Reset after Escape",
+	Description = "Resets character after escaping (Practice Protection always resets)",
+	Default = false,
+	Callback = function(state)
+		ctx.opt.resetAfterEscape = state
+	end
+})
+
+local ForceLoadToggle = SafeguardsSection:AddToggle("forceLoad", {
+	Title = "Force Load (3s Timeout)",
+	Description = "Force starts round if map loading exceeds 3 seconds",
+	Default = false,
+	Callback = function(state)
+		ctx.opt.forceLoad = state
+	end
+})
+
+local GodModeToggle = SafeguardsSection:AddToggle("godModeActive", {
+	Title = "Enable God Mode",
+	Description = "Keeps health at 1000 when active",
+	Default = false,
+	Callback = function(state)
+		ctx.opt.godModeActive = state
+	end
+})
+
+local DelaysSection = Tabs.Autofarm:AddSection("Navigation & Reset Delays")
+
+local StartDelaySlider = DelaysSection:AddSlider("startDelay", {
+	Title = "Autofarm Start Delay",
+	Description = "Delays button navigation (seconds)",
+	Default = 0,
+	Min = 0,
+	Max = 30,
+	Rounding = 0,
+	Callback = function(v)
+		ctx.opt.startDelay = v
+	end
+})
+
+local ResetDelaySlider = DelaysSection:AddSlider("resetDelay", {
+	Title = "Reset Delay",
+	Description = "Delays character reset (seconds)",
+	Default = 0,
+	Min = 0,
+	Max = 10,
+	Rounding = 0,
+	Callback = function(v)
+		ctx.opt.resetDelay = v
+	end
+})
+
+-- ------------------------------------------------------------------------------
+-- Tab 2: Map & Challenges Controls
+-- ------------------------------------------------------------------------------
+local DifficultySection = Tabs.Map:AddSection("Difficulty Limiter")
+
+local EnforceDiffToggle = DifficultySection:AddToggle("enforceDifficulty", {
+	Title = "Enforce Difficulty Limiter",
+	Description = "Resets to skip hard maps",
+	Default = false,
+	Callback = function(state)
+		ctx.opt.enforceDifficulty = state
+	end
+})
+
+local TargetDiffDropdown = DifficultySection:AddDropdown("targetDifficulty", {
+	Title = "Max Difficulty Level",
+	Description = "Skips maps harder than choice",
+	Values = {"None", "Easy", "Normal", "Hard", "Insane", "Crazy", "Crazy+"},
+	Default = "Crazy+",
+	Callback = function(v)
+		ctx.opt.targetDifficulty = v
+	end
+})
+
+local ServerSection = Tabs.Map:AddSection("Challenge Engine")
+
+local ChallengeEngineToggle = ServerSection:AddToggle("challengeEngineEnabled", {
+	Title = "Challenge Engine",
+	Description = "Master switch for challenge automation",
+	Default = false,
+	Callback = function(state)
+		ctx.opt.challengeEngineEnabled = state
+		ctx.updateChallengeEngineMode()
+	end
+})
+
+local ChallengeModeDropdown = ServerSection:AddDropdown("challengeMode", {
+	Title = "Execution Mode",
+	Description = "Select challenge handling strategy",
+	Values = {
+		"Smart Completion & Smart Cycling",
+		"10-Min Blind Cycle Only",
+		"Both (Smart Completion + 10-Min Cycle)"
+	},
+	Default = "Smart Completion & Smart Cycling",
+	Callback = function(v)
+		ctx.opt.challengeMode = v
+		ctx.updateChallengeEngineMode()
+	end
+})
+
+-- ------------------------------------------------------------------------------
+-- Tab 3: Boosts & Votes Controls
+-- ------------------------------------------------------------------------------
+local XPVoteSection = Tabs.BoostVote:AddSection("XP Auto-Voter Engine")
+
+local VotingEngineToggle = XPVoteSection:AddToggle("votingEngineEnabled", {
+	Title = "Map Voting Engine",
+	Description = "Master switch for map voting automation",
+	Default = false,
+	Callback = function(state)
+		ctx.opt.votingEngineEnabled = state
+		ctx.updateVotingEngineMode()
+	end
+})
+
+local VotingStrategyDropdown = XPVoteSection:AddDropdown("votingStrategy", {
+	Title = "Voting Strategy",
+	Description = "Select voting behavior strategy",
+	Values = {
+		"Highest XP Map (Auto-Vote)",
+		"Auto Full Vote (Dump Votes)",
+		"Highest XP + Full Vote Burst"
+	},
+	Default = "Highest XP Map (Auto-Vote)",
+	Callback = function(v)
+		ctx.opt.votingStrategy = v
+		ctx.updateVotingEngineMode()
+	end
+})
+
+local CoinUnlockToggle = XPVoteSection:AddToggle("allowCoinUnlock", {
+	Title = "Allow Coin Unlock for Vote",
+	Description = "Pays coins to unlock locked high XP maps",
+	Default = true,
+	Callback = function(state)
+		ctx.opt.allowCoinUnlock = state
+	end
+})
+
+local VoteCapInput = XPVoteSection:AddInput("maxVoteCap", {
+	Title = "Vote Cap",
+	Description = "Sets max votes to dump (Min: 1)",
+	Default = "10",
+	Placeholder = "10",
+	Numeric = true,
+	Finished = true,
+	Callback = function(text)
+		local num = tonumber(text)
+		if num then
+			local cleanVal = math.max(1, math.floor(num))
+			ctx.opt.maxVoteCap = cleanVal
+			ctx.note(string.format("Vote Cap updated to %d!", cleanVal), "Info")
+			ctx.log(string.format("Updated Vote Cap to %d", cleanVal), "BOOST")
+		end
+	end
+})
+
+local IntensityBoostSection = Tabs.BoostVote:AddSection("Intensity Boost Engine")
+
+local BoostEngineToggle = IntensityBoostSection:AddToggle("boostEngineEnabled", {
+	Title = "Intensity Boost Engine",
+	Description = "Master switch for gem boosts",
+	Default = false,
+	Callback = function(state)
+		ctx.opt.boostEngineEnabled = state
+		ctx.updateBoostEngineMode()
+	end
+})
+
+local BoostTriggerDropdown = IntensityBoostSection:AddDropdown("boostTriggers", {
+	Title = "Boost Trigger Conditions",
+	Description = "Select events that trigger 20-gem boosts",
+	Values = {
+		"Round Start",
+		"On Death",
+		"On Escape",
+		"Player Idle (>1s)"
+	},
+	Multi = true,
+	Default = { ["Round Start"] = true },
+	Callback = function(Value)
+		ctx.opt.boostTriggers = Value
+	end
+})
+
+local ManualBoostButton = IntensityBoostSection:AddButton({
+	Title = "Manual Full Boost (20 gems)",
+	Description = "Sends one-time manual boost",
+	Callback = ctx.triggerAutoBoost
+})
+
+-- ------------------------------------------------------------------------------
+-- Tab 4: Extras Section
+-- ------------------------------------------------------------------------------
+local ExtrasSection = Tabs.Extras:AddSection("Analytics & Debugging")
+
+local DebugWindowButton = ExtrasSection:AddButton({
+	Title = "Open Debug Logs & Analytics",
+	Description = "Opens real-time script activity modal window",
+	Callback = function()
+		ctx.toggleDebugUI()
+	end
+})
+
+local ClearStatsButton = ExtrasSection:AddButton({
+	Title = "Clear Debug Stats & Logs",
+	Description = "Resets all counter statistics to zero",
+	Callback = function()
+		ctx.stats.mapsFarmed = 0
+		ctx.stats.escapes = 0
+		ctx.stats.forceLoads = 0
+		ctx.stats.autoRebirths = 0
+		ctx.stats.autoBoosts = 0
+		ctx.stats.lostPages = 0
+		ctx.stats.rescues = 0
+		ctx.stats.challengesCycled = 0
+		ctx.stats.xpVotes = 0
+		ctx.stats.autoFullVotes = 0
+		ctx.stats.logs = {}
+		ctx.log("All debug logs and statistics cleared.", "SYSTEM")
+		ctx.note("Debug counters reset!", "Info")
+	end
+})
+
+local SettingsSection = Tabs.Extras:AddSection("Interface Settings")
+
+local KeybindSetting = SettingsSection:AddKeybind("MinimizeKeybind", {
+	Title = "Minimize Keybind",
+	Description = "Keybind to toggle UI window visibility",
+	Mode = "Toggle",
+	Default = "LeftControl",
+	Callback = function() end,
+	ChangedCallback = function(NewKey)
+		Fluent.MinimizeKeybind = Fluent.Options.MinimizeKeybind
+	end
+})
+
+-- ------------------------------------------------------------------------------
+-- Tab 5: Credits Section
+-- ------------------------------------------------------------------------------
+local CreditsSection = Tabs.Credits:AddSection("Authors & Credits")
+
+CreditsSection:AddParagraph({
+	Title = "FE2 Autofarm Engine",
+	Content = "Original Script Creator: " .. CREATOR_TAG .. "\nDiscord Support: " .. DISCORD_INVITE
+})
+
+local CopyTagButton = CreditsSection:AddButton({
+	Title = "Copy Creator Discord Tag",
+	Description = "Copies tomatotxt to clipboard",
+	Callback = function()
+		if setclipboard then setclipboard("tomatotxt") end
+	end
+})
+
+local CopyInviteButton = CreditsSection:AddButton({
+	Title = "Copy Discord Invite",
+	Description = "Copies support link to clipboard",
+	Callback = function()
+		if setclipboard then setclipboard(DISCORD_INVITE) end
+	end
+})
+
+-- FORCE TAB 1 SELECTION ON STARTUP (WITH DEFERRED FLIPPER MOUNT DELAY)
+task.spawn(function()
+	task.wait(0.05)
+	pcall(function()
+		if Tabs and Tabs.Autofarm then
+			if Tabs.Autofarm.Select then
+				Tabs.Autofarm:Select()
+			end
+		end
+		if Window and Window.SelectTab then
+			Window:SelectTab(1)
+			if Tabs and Tabs.Autofarm then
+				Window:SelectTab(Tabs.Autofarm)
+			end
+		end
+	end)
+end)
+
+-- Toast Notification
+Fluent:Notify({
+	Title = "FE2 Autofarm Loaded",
+	Content = "Fluent Interface initialized successfully.",
+	Duration = 5
+})
+
+ctx.note("FE2 Autofarm Ready!", "Success")
+ctx.log("FE2 Autofarm initialized successfully", "SYSTEM")
