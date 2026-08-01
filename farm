@@ -100,7 +100,7 @@ local ctx = {
 		resettingAfterEscape = false,
 		isPracticeProtectionRun = false,
 		deathCFrame = nil,
-		hasBoostedIdleThisMap = false, -- Single-Boost Map Cap for Player Idle
+		hasBoostedIdleThisMap = false,
 		isInternalAlert = false,
 		updGameStateFn = nil,
 		escapeIndices = {},
@@ -216,9 +216,11 @@ ctx.log = function(msg, category)
 end
 
 -- ==============================================================================
--- [AUTHORSHIP & CREDITS]
+-- [AUTHORSHIP & CREDITS INTEGRITY PROTECTION]
 -- ==============================================================================
-local CREATOR_TAG = "tomatotxt on discord"
+local CREATOR_DISCORD = "tomato.txt"
+local CREATOR_GITHUB = "tomatotxt"
+local CREATOR_TAG = "tomato.txt on discord (tomatotxt on github)"
 local STYLE_CREDIT = "ltseverydayyou"
 local DISCORD_INVITE = "discord.gg/8N2M9fHJqa"
 local MAP_INFO_URL = "https://github.com/tomatotxt/-/raw/_/MapInfo.json"
@@ -228,7 +230,7 @@ ctx.verifyIntegrity = function()
 	for i = 1, #CREATOR_TAG do
 		hash += string.byte(CREATOR_TAG, i)
 	end
-	if hash ~= 2041 or CREATOR_TAG ~= "tomatotxt on discord" then
+	if hash ~= 3946 or CREATOR_TAG ~= "tomato.txt on discord (tomatotxt on github)" or CREATOR_DISCORD ~= "tomato.txt" or CREATOR_GITHUB ~= "tomatotxt" then
 		ctx.live = false
 		_G.LoopCancel = true
 		error("Unauthorized Modification: Author credits tampered with.")
@@ -1613,7 +1615,7 @@ ctx.onMapLoad = function(map)
 	end
 
 	local rescue = ctx.findDescendantNamed(map, "_Rescue")
-	if rescue and r and r.Parent then
+	if rescue and rescue:IsA("Instance") and r and r.Parent then
 		local contact = rescue:IsA("BasePart") and rescue or (rescue:FindFirstChild("Contact") or rescue:FindFirstChildOfClass("BasePart"))
 		if contact and contact:IsA("BasePart") then
 			r.CFrame = CFrame.new(contact.Position)
@@ -1622,6 +1624,7 @@ ctx.onMapLoad = function(map)
 			ctx.stats.rescues += 1
 			ctx.note("Survivor Rescued.", "Item")
 			ctx.log("Rescued Survivor NPC", "ITEM")
+			task.wait(0.048) -- 48ms server catch-up delay for Escapee Bonus
 		end
 	end
 
@@ -1996,7 +1999,7 @@ ctx.Fluent = Fluent
 
 local Window = Fluent:CreateWindow({
 	Title = "FE2 Autofarm",
-	SubTitle = "by tomatotxt",
+	SubTitle = "by tomato.txt",
 	TabWidth = 160,
 	Size = UDim2.fromOffset(580, 460),
 	Theme = "Dark",
@@ -2329,14 +2332,22 @@ local CreditsSection = Tabs.Credits:AddSection("Authors & Credits")
 
 CreditsSection:AddParagraph({
 	Title = "FE2 Autofarm Engine",
-	Content = "Original Script Creator: " .. CREATOR_TAG .. "\nDiscord Support: " .. DISCORD_INVITE
+	Content = "Creator: " .. CREATOR_DISCORD .. " (Discord)\nGitHub: " .. CREATOR_GITHUB .. "\nDiscord Support: " .. DISCORD_INVITE
 })
 
 local CopyTagButton = CreditsSection:AddButton({
 	Title = "Copy Creator Discord Tag",
-	Description = "Copies tomatotxt to clipboard",
+	Description = "Copies " .. CREATOR_DISCORD .. " to clipboard",
 	Callback = function()
-		if setclipboard then setclipboard("tomatotxt") end
+		if setclipboard then setclipboard(CREATOR_DISCORD) end
+	end
+})
+
+local CopyGithubButton = CreditsSection:AddButton({
+	Title = "Copy Creator GitHub Profile",
+	Description = "Copies " .. CREATOR_GITHUB .. " to clipboard",
+	Callback = function()
+		if setclipboard then setclipboard("https://github.com/" .. CREATOR_GITHUB) end
 	end
 })
 
