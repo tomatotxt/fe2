@@ -530,7 +530,7 @@ ctx.enterLiftQueueNow = function()
 end
 
 -- ==============================================================================
--- [PRACTICE PROTECTION MAP FARM ENGINE]
+-- [PRACTICE PROTECTION MAP FARM ENGINE WITH EMERGENCY FALLBACK]
 -- ==============================================================================
 ctx.runPracticeProtectionFarm = function(deathCF)
 	if ctx.cache.currentlyFarming or ctx.cache.escaped then return end
@@ -549,7 +549,29 @@ ctx.runPracticeProtectionFarm = function(deathCF)
 		local wasFarming = ctx.opt.farmActive
 		ctx.cache.isPracticeProtectionRun = true
 		ctx.opt.farmActive = true
-		ctx.onMapLoad(map)
+
+		local ok, err = pcall(function()
+			ctx.onMapLoad(map)
+		end)
+
+		if not ok then
+			ctx.log("Practice Protection Farm Error: " .. tostring(err), "ERROR")
+			ctx.note("Practice Protection error during farm. Force escaping...", "Error")
+
+			-- Emergency Fallback Escape so player is NEVER stuck in God Mode
+			pcall(function()
+				ctx.setNoclip(false)
+				ctx.cache.escaped = true
+				ctx.cache.exitPhaseActive = true
+				local pk = ctx.getPasskey()
+				if pk and SurvivedRemote then SurvivedRemote:FireServer(pk, 100) end
+				local r = select(1, ctx.rh(false))
+				if r and deathCF then r.CFrame = deathCF end
+				task.wait(ctx.opt.resetDelay or 0.5)
+				ctx.safeResetCharacter()
+			end)
+		end
+
 		ctx.opt.farmActive = wasFarming
 		ctx.cache.isPracticeProtectionRun = false
 		ctx.cache.deathCFrame = nil
@@ -868,6 +890,7 @@ if ClmEnv and rawNativeAlert then
 	end
 end
 
+local lastNotifyTime = 0
 ctx.note = function(txt, colType)
 	if not ctx.opt.alertsEnabled then return end
 	ctx.verifyIntegrity()
@@ -878,7 +901,9 @@ ctx.note = function(txt, colType)
 		pcall(function() rawNativeAlert(str, col, nil, nil) end)
 		ctx.cache.isInternalAlert = false
 	end
-	if ctx.Fluent then
+	local now = os.clock()
+	if ctx.Fluent and (now - lastNotifyTime >= 1.5) then
+		lastNotifyTime = now
 		pcall(function()
 			ctx.Fluent:Notify({
 				Title = "FE2 Autofarm",
@@ -904,8 +929,10 @@ end
 if LP then
 	ctx.bind(LP.Idled:Connect(function()
 		if VUser then
-			VUser:CaptureController()
-			VUser:ClickButton2(Vector2.zero)
+			pcall(function()
+				VUser:CaptureController()
+				VUser:ClickButton2(Vector2.zero)
+			end)
 		end
 	end))
 end
@@ -915,21 +942,8 @@ end
 -- ==============================================================================
 ctx.forceFinishLoading = function()
 	pcall(function()
-		local mp = Wsp and Wsp:FindFirstChild("Multiplayer")
-		if mp then
-			local map = mp:FindFirstChild("Map") or mp:FindFirstChild("NewMap")
-			if map and __exec.getconnections and __exec.setupvalue and __exec.getupvalue then
-				for _, con in ipairs(getconnections(map.DescendantAdded)) do
-					if con.Function then
-						for i = 1, 10 do
-							local ok, _, val = pcall(function() return __exec.getupvalue(con.Function, i) end)
-							if ok and type(val) == "number" then
-								pcall(__exec.setupvalue, con.Function, i, 999999)
-							end
-						end
-					end
-				end
-			end
+		if ClmEnv and ClmEnv.updGameState and __exec.setupvalue and type(ctx.cache.escapeIndices) == "table" then
+			pcall(__exec.setupvalue, ClmEnv.updGameState, 16, nil)
 		end
 	end)
 	ctx.hideLoadingUI()
@@ -1122,8 +1136,24 @@ ctx.initDebugWindow = function()
 	logList.SortOrder = Enum.SortOrder.LayoutOrder
 	logList.Padding = UDim.new(0, 2)
 
+	-- PRE-ALLOCATED UI POOL (Zero Instance churn during AFK logging)
+	local logLabelPool = {}
+	for i = 1, 30 do
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -10, 0, 18)
+		lbl.Text = ""
+		lbl.TextColor3 = Color3.fromRGB(200, 220, 240)
+		lbl.Font = Enum.Font.Code
+		lbl.TextSize = 11
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.BackgroundTransparency = 1
+		lbl.Visible = false
+		lbl.Parent = logsFrame
+		logLabelPool[i] = lbl
+	end
+
 	gui.Parent = parentContainer
-	ctx.uiElements = { mainFrame = frame, statLabels = statLabels, logsFrame = logsFrame }
+	ctx.uiElements = { mainFrame = frame, statLabels = statLabels, logsFrame = logsFrame, logPool = logLabelPool }
 	return frame
 end
 
@@ -1134,21 +1164,21 @@ ctx.updateDebugUI = function()
 			label.Text = tostring(ctx.stats[key])
 		end
 	end
-	local container = ctx.uiElements.logsFrame
-	for _, child in ipairs(container:GetChildren()) do
-		if child:IsA("TextLabel") then child:Destroy() end
-	end
-	for i = 1, math.min(30, #ctx.stats.logs) do
-		local text = ctx.stats.logs[i]
-		local lbl = Instance.new("TextLabel")
-		lbl.Size = UDim2.new(1, -10, 0, 18)
-		lbl.Text = "  " .. text
-		lbl.TextColor3 = Color3.fromRGB(200, 220, 240)
-		lbl.Font = Enum.Font.Code
-		lbl.TextSize = 11
-		lbl.TextXAlignment = Enum.TextXAlignment.Left
-		lbl.BackgroundTransparency = 1
-		lbl.Parent = container
+
+	local pool = ctx.uiElements.logPool
+	if not pool then return end
+
+	local logsCount = #ctx.stats.logs
+	for i = 1, 30 do
+		local lbl = pool[i]
+		if lbl then
+			if i <= logsCount then
+				lbl.Text = "  " .. ctx.stats.logs[i]
+				lbl.Visible = true
+			else
+				lbl.Visible = false
+			end
+		end
 	end
 end
 
@@ -1321,8 +1351,8 @@ ctx.getMapDifficulty = function()
 	local ok, res = pcall(function()
 		local lobby = ctx.ffc(Wsp, "Lobby")
 		local gi = ctx.ffc(lobby, "GameInfo")
-		local sg = ctx.ffc(gi, "SurfaceGui")
-		local fr = ctx.ffc(sg, "Frame")
+		local sg = gi and gi:FindFirstChild("SurfaceGui")
+		local fr = sg and sg:FindFirstChild("Frame")
 		local dl = fr and fr:FindFirstChild("Difficulty") and fr.Difficulty:FindFirstChild("Difficulty")
 		if dl then
 			return dl.Text:split(":")[1]:gsub("^%s*(.-)%s*$", "%1")
@@ -1658,7 +1688,8 @@ ctx.onMapLoad = function(map)
 					end
 				end
 			else
-				if ctx.opt.playAfterButtons then
+				-- PRACTICE PROTECTION OVERRIDE: Must always perform full escape
+				if ctx.opt.playAfterButtons and not ctx.cache.isPracticeProtectionRun then
 					ctx.note("All buttons pressed! Teleporting to spawn...", "Success")
 					ctx.log("Pressed all map buttons cleanly", "AUTOFARM")
 					if r and spawnCF then
@@ -1842,6 +1873,14 @@ ctx.startBackgroundTasks = function()
 		end
 	end)
 
+	-- PERIODIC LUA GARBAGE COLLECTION LOOP (Prevents long-session RAM expansion)
+	ctx.spawnLoop(function()
+		while ctx.live do
+			task.wait(60)
+			pcall(function() collectgarbage("step", 100) end)
+		end
+	end)
+
 	ctx.spawnLoop(function()
 		local lastCycle = 0
 		while ctx.live do
@@ -1872,14 +1911,22 @@ ctx.startBackgroundTasks = function()
 		end
 	end)
 
+	local charCons = {}
 	local hookGod = function(c)
 		if not c then return end
+
+		-- Explicitly disconnect previous character connections to free RAM
+		for i = #charCons, 1, -1 do
+			if charCons[i] then pcall(function() charCons[i]:Disconnect() end) end
+			charCons[i] = nil
+		end
+
 		ctx.updateChrPartsCache(c)
 
-		ctx.bind(c.DescendantAdded:Connect(function(p)
+		table.insert(charCons, c.DescendantAdded:Connect(function(p)
 			if p:IsA("BasePart") then table.insert(ctx.cache.chrParts, p) end
 		end))
-		ctx.bind(c.DescendantRemoving:Connect(function(p)
+		table.insert(charCons, c.DescendantRemoving:Connect(function(p)
 			for i = #ctx.cache.chrParts, 1, -1 do
 				if ctx.cache.chrParts[i] == p then
 					table.remove(ctx.cache.chrParts, i)
@@ -1890,7 +1937,7 @@ ctx.startBackgroundTasks = function()
 
 		local h = c:WaitForChild("Humanoid", 10)
 		if h then
-			ctx.bind(h:GetPropertyChangedSignal("Health"):Connect(function()
+			table.insert(charCons, h:GetPropertyChangedSignal("Health"):Connect(function()
 				if not ctx.cache.resettingChar then
 					if ctx.opt.godModeActive and h.Health < 1000 then
 						h.Health = 1000
@@ -2199,7 +2246,7 @@ local BoostEngineToggle = IntensityBoostSection:AddToggle("boostEngineEnabled", 
 	Default = false,
 	Callback = function(state)
 		ctx.opt.boostEngineEnabled = state
-		ctx.updateBoostEngineMode()
+		pcall(function() ctx.updateBoostEngineMode() end)
 	end
 })
 
