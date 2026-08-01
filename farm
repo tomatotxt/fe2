@@ -230,7 +230,7 @@ ctx.verifyIntegrity = function()
 	for i = 1, #CREATOR_TAG do
 		hash += string.byte(CREATOR_TAG, i)
 	end
-	if hash ~= 3946 or CREATOR_TAG ~= "tomato.txt on discord (tomatotxt on github)" or CREATOR_DISCORD ~= "tomato.txt" or CREATOR_GITHUB ~= "tomatotxt" then
+	if hash ~= 3906 or CREATOR_TAG ~= "tomato.txt on discord (tomatotxt on github)" or CREATOR_DISCORD ~= "tomato.txt" or CREATOR_GITHUB ~= "tomatotxt" then
 		ctx.live = false
 		_G.LoopCancel = true
 		error("Unauthorized Modification: Author credits tampered with.")
@@ -546,7 +546,7 @@ ctx.runPracticeProtectionFarm = function(deathCF)
 	ctx.note("Practice Protection Triggered! Executing full farm sequence...", "Warning")
 	ctx.log("Practice Protection executing full map farm sequence", "PRACTICE")
 
-	ctx.checkAndTriggerBoost("On Death")
+	pcall(function() ctx.checkAndTriggerBoost("On Death") end)
 
 	task.spawn(function()
 		local wasFarming = ctx.opt.farmActive
