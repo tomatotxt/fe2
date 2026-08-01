@@ -100,6 +100,7 @@ local ctx = {
 		resettingAfterEscape = false,
 		isPracticeProtectionRun = false,
 		deathCFrame = nil,
+		hasBoostedIdleThisMap = false, -- Single-Boost Map Cap for Player Idle
 		isInternalAlert = false,
 		updGameStateFn = nil,
 		escapeIndices = {},
@@ -735,31 +736,36 @@ ctx.castInstantFullVote = function(targetMap, startingVoteIndex)
 	ctx.cache.fullVoteInProgress = true
 	ctx.cache.hasCompletedFullVote = true
 
-	local maxAllowedVotes = ctx.opt.maxVoteCap or 10
-	local baseExtraCost = targetMap.extraVoteCost or 10
-	local startIndex = startingVoteIndex or 1
+	local totalCap = tonumber(ctx.opt.maxVoteCap) or 10
+	local currentVotes = startingVoteIndex or 1
+	local extraVotesNeeded = math.max(0, totalCap - currentVotes)
 
-	if startIndex >= maxAllowedVotes then
+	if extraVotesNeeded <= 0 then
 		ctx.cache.fullVoteInProgress = false
 		return
 	end
 
+	local baseExtraCost = targetMap.extraVoteCost or 10
 	local votesCast = 0
-	for voteIndex = startIndex, maxAllowedVotes - 1 do
-		local extraCost = math.clamp(baseExtraCost + (voteIndex - 1) * 10, 0, 50)
+
+	for i = 1, extraVotesNeeded do
+		local voteIndex = currentVotes + i
+		local extraCost = math.clamp(baseExtraCost + (voteIndex - 2) * 10, 0, 50)
+
 		if extraCost > 0 and ctx.getCoins() < extraCost then
 			ctx.note(string.format("Full Vote Stopped: Need %d coins (Has %d).", extraCost, ctx.getCoins()), "Warning")
-			ctx.log(string.format("Auto Full Vote paused: Insufficient coins for vote #%d", voteIndex + 1), "BOOST")
+			ctx.log(string.format("Auto Full Vote paused: Insufficient coins for vote #%d", voteIndex), "BOOST")
 			break
 		end
+
 		DoMapVoteRemote:Fire(targetMap.ID, extraCost)
 		votesCast += 1
 	end
 
 	if votesCast > 0 then
 		ctx.stats.autoFullVotes += 1
-		ctx.log(string.format("Instant Full Vote: Dumped %d votes on %s (Cap: %d)", votesCast, targetMap.name, maxAllowedVotes), "BOOST")
-		ctx.note(string.format("Full Vote Burst: Dumped %d votes on %s!", votesCast, targetMap.name), "Success")
+		ctx.log(string.format("Instant Full Vote Burst: Queued %d extra votes on %s (Total: %d)", votesCast, targetMap.name, currentVotes + votesCast), "BOOST")
+		ctx.note(string.format("Full Vote Burst: Queued %d extra votes on %s!", votesCast, targetMap.name), "Success")
 	end
 
 	ctx.cache.fullVoteInProgress = false
@@ -845,7 +851,7 @@ ctx.triggerAutoFullVote = function(voteData)
 
 	local mapID = playerVote.mapID
 	local currentVotes = playerVote.voteCount
-	local targetCap = ctx.opt.maxVoteCap or 10
+	local targetCap = tonumber(ctx.opt.maxVoteCap) or 10
 
 	if currentVotes >= targetCap then return end
 
@@ -1808,6 +1814,7 @@ ctx.startBackgroundTasks = function()
 			ctx.cache.currentlyFarming = false
 			ctx.cache.isPracticeProtectionRun = false
 			ctx.cache.deathCFrame = nil
+			ctx.cache.hasBoostedIdleThisMap = false
 
 			ctx.fireLoadedMap()
 
@@ -1844,31 +1851,28 @@ ctx.startBackgroundTasks = function()
 		end
 	end)
 
-	-- PLAYER IDLE BOOST MONITOR LOOP (>1s Stationary)
+	-- PLAYER IDLE BOOST MONITOR LOOP (>1s Stationary - Max Once Per Map)
 	ctx.spawnLoop(function()
 		local idleTime = 0
-		local hasBoostedThisIdle = false
 
 		while ctx.live do
 			task.wait(0.2)
-			if ctx.isIngame() and ctx.isBoostTriggerEnabled("Player Idle (>1s)") then
+			if ctx.isIngame() and ctx.isBoostTriggerEnabled("Player Idle (>1s)") and not ctx.cache.hasBoostedIdleThisMap then
 				local r = select(1, ctx.rh(false))
 				if r then
 					local speed = r.AssemblyLinearVelocity.Magnitude
 					if speed < 0.2 then
 						idleTime += 0.2
-						if idleTime >= 1.0 and not hasBoostedThisIdle then
-							hasBoostedThisIdle = true
+						if idleTime >= 1.0 and not ctx.cache.hasBoostedIdleThisMap then
+							ctx.cache.hasBoostedIdleThisMap = true
 							ctx.triggerAutoBoost()
 						end
 					else
 						idleTime = 0
-						hasBoostedThisIdle = false
 					end
 				end
 			else
 				idleTime = 0
-				hasBoostedThisIdle = false
 			end
 		end
 	end)
@@ -2226,7 +2230,7 @@ local VoteCapInput = XPVoteSection:AddInput("maxVoteCap", {
 	Default = "10",
 	Placeholder = "10",
 	Numeric = true,
-	Finished = true,
+	Finished = false,
 	Callback = function(text)
 		local num = tonumber(text)
 		if num then
