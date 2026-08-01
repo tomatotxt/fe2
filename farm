@@ -225,12 +225,21 @@ local STYLE_CREDIT = "ltseverydayyou"
 local DISCORD_INVITE = "discord.gg/8N2M9fHJqa"
 local MAP_INFO_URL = "https://github.com/tomatotxt/-/raw/_/MapInfo.json"
 
+local EXPECTED_HASH = (function()
+	local sum = 0
+	local ref = "tomato.txt on discord (tomatotxt on github)"
+	for i = 1, #ref do
+		sum = sum + string.byte(ref, i)
+	end
+	return sum
+end)()
+
 ctx.verifyIntegrity = function()
 	local hash = 0
 	for i = 1, #CREATOR_TAG do
-		hash += string.byte(CREATOR_TAG, i)
+		hash = hash + string.byte(CREATOR_TAG, i)
 	end
-	if hash ~= 3906 or CREATOR_TAG ~= "tomato.txt on discord (tomatotxt on github)" or CREATOR_DISCORD ~= "tomato.txt" or CREATOR_GITHUB ~= "tomatotxt" then
+	if hash ~= EXPECTED_HASH or CREATOR_TAG ~= "tomato.txt on discord (tomatotxt on github)" or CREATOR_DISCORD ~= "tomato.txt" or CREATOR_GITHUB ~= "tomatotxt" then
 		ctx.live = false
 		_G.LoopCancel = true
 		error("Unauthorized Modification: Author credits tampered with.")
