@@ -1,0 +1,462 @@
+-- ================================================================= --
+--      FE2 CONTINUOUS VISUAL PATH & JUMP HUD (PERMANENT ENGINE)     --
+-- ================================================================= --
+
+local UserInputService = game:GetService("UserInputService")
+local HttpService      = game:GetService("HttpService")
+local RunService       = game:GetService("RunService")
+local ReplicatedStorage= game:GetService("ReplicatedStorage")
+local Players          = game:GetService("Players")
+
+local LocalPlayer = Players.LocalPlayer
+local Multiplayer = workspace:WaitForChild("Multiplayer")
+
+-- // SINGLETON & RE-EXECUTION GUARD //
+if getgenv().TASVisualHUD then
+    pcall(function() getgenv().TASVisualHUD:Destroy() end)
+    getgenv().TASVisualHUD = nil
+end
+
+-- // CORE CONSTANTS //
+local LIFT_POSITION        = Vector3.new(-25, -144, 139)
+local GRID_CELL_SIZE       = 10   -- Spatial hashing cell size (studs)
+local JUMP_CIRCLE_RADIUS   = 1.0  -- 1 Stud Radius (2 Studs Diameter)
+local PATH_STEP_INTERVAL   = 3    -- Waypoint spacing
+local MAX_WAYPOINTS        = 15
+
+-- // HUD OVERLAY CLASS //
+local VisualHUD = {}
+VisualHUD.__index = VisualHUD
+
+function VisualHUD.new()
+    local self = setmetatable({}, VisualHUD)
+    
+    self.PathGuideEnabled   = true
+    self.JumpCirclesEnabled = true
+    
+    self.TASData            = nil
+    self.SpatialGrid        = {}
+    self.JumpNodes          = {}
+    self.MapOffset          = Vector3.zero
+    self.MapName            = nil
+    self.IsCleanedUp        = false
+    
+    self.Connections        = {}
+    self.WaypointPool       = {}
+    
+    self:InitializeAlerts()
+    self:InitializeGUI()
+    self:InitializePools()
+    
+    return self
+end
+
+-- // UTILITY & ALERT SYSTEM //
+function VisualHUD:Log(msg, color)
+    print("[Visual HUD] " .. msg)
+    if self.CLMAIN and type(self.CLMAIN.newAlert) == "function" then
+        self.CLMAIN.newAlert("[HUD] " .. msg, color or Color3.fromRGB(0, 200, 255))
+    end
+end
+
+function VisualHUD:InitializeAlerts()
+    pcall(function()
+        self.CLMAIN = getsenv(LocalPlayer.PlayerScripts:WaitForChild("CL_MAIN_GameScript", 5))
+    end)
+end
+
+-- // SPATIAL HASH GRID (O(1) NEAREST FRAME LOOKUP) //
+function VisualHUD:GetGridKey(pos)
+    local gx = math.floor(pos.X / GRID_CELL_SIZE)
+    local gy = math.floor(pos.Y / GRID_CELL_SIZE)
+    local gz = math.floor(pos.Z / GRID_CELL_SIZE)
+    return gx .. "_" .. gy .. "_" .. gz
+end
+
+function VisualHUD:BuildSpatialGrid()
+    self.SpatialGrid = {}
+    if not self.TASData then return end
+    
+    for i, frame in ipairs(self.TASData) do
+        local pos = Vector3.new(frame.CCFrame[1], frame.CCFrame[2], frame.CCFrame[3]) + self.MapOffset
+        local key = self:GetGridKey(pos)
+        
+        if not self.SpatialGrid[key] then
+            self.SpatialGrid[key] = {}
+        end
+        table.insert(self.SpatialGrid[key], { Index = i, Position = pos })
+    end
+end
+
+function VisualHUD:GetClosestFrameIndex(playerPos)
+    if not self.TASData then return 1 end
+    
+    local gx = math.floor(playerPos.X / GRID_CELL_SIZE)
+    local gy = math.floor(playerPos.Y / GRID_CELL_SIZE)
+    local gz = math.floor(playerPos.Z / GRID_CELL_SIZE)
+    
+    local closestIndex = 1
+    local shortestDist = math.huge
+    
+    for x = -1, 1 do
+        for y = -1, 1 do
+            for z = -1, 1 do
+                local key = (gx + x) .. "_" .. (gy + y) .. "_" .. (gz + z)
+                local cell = self.SpatialGrid[key]
+                if cell then
+                    for _, entry in ipairs(cell) do
+                        local dist = (playerPos - entry.Position).Magnitude
+                        if dist < shortestDist then
+                            shortestDist = dist
+                            closestIndex = entry.Index
+                        end
+                    end
+                end
+            end
+        end
+    end
+    
+    if shortestDist == math.huge then
+        for i, frame in ipairs(self.TASData) do
+            local pos = Vector3.new(frame.CCFrame[1], frame.CCFrame[2], frame.CCFrame[3]) + self.MapOffset
+            local dist = (playerPos - pos).Magnitude
+            if dist < shortestDist then
+                shortestDist = dist
+                closestIndex = i
+            end
+        end
+    end
+    
+    return closestIndex
+end
+
+-- // INSTANCE POOLING //
+function VisualHUD:InitializePools()
+    self.VisualFolder = Instance.new("Folder")
+    self.VisualFolder.Name = "TAS_Path_Indicators"
+    self.VisualFolder.Parent = workspace
+    
+    self.JumpVisualFolder = Instance.new("Folder")
+    self.JumpVisualFolder.Name = "TAS_Jump_Circles"
+    self.JumpVisualFolder.Parent = workspace
+    
+    for i = 1, MAX_WAYPOINTS do
+        local p = Instance.new("Part")
+        p.Size = Vector3.new(0.8, 0.8, 2)
+        p.Anchored = true
+        p.CanCollide = false
+        p.Material = Enum.Material.Neon
+        p.Color = Color3.fromRGB(0, 255, 180)
+        p.Transparency = 1
+        p.Parent = self.VisualFolder
+        
+        local mesh = Instance.new("SpecialMesh", p)
+        mesh.MeshType = Enum.MeshType.Wedge
+        
+        table.insert(self.WaypointPool, p)
+    end
+end
+
+function VisualHUD:ClearMapData()
+    for _, p in ipairs(self.WaypointPool) do p.Transparency = 1 end
+    if self.JumpVisualFolder then self.JumpVisualFolder:ClearAllChildren() end
+    self.TASData = nil
+    self.SpatialGrid = {}
+    self.JumpNodes = {}
+    self.MapOffset = Vector3.zero
+    self.MapName = nil
+end
+
+function VisualHUD:UpdatePathGuide(closestIdx)
+    if not self.PathGuideEnabled or not self.TASData then
+        for _, p in ipairs(self.WaypointPool) do p.Transparency = 1 end
+        return
+    end
+
+    for i = 1, MAX_WAYPOINTS do
+        local targetFrameIdx = closestIdx + (i * PATH_STEP_INTERVAL)
+        local part = self.WaypointPool[i]
+        
+        if targetFrameIdx <= #self.TASData then
+            local frame = self.TASData[targetFrameIdx]
+            local nextFrame = self.TASData[math.min(targetFrameIdx + 1, #self.TASData)]
+            
+            local pos = Vector3.new(frame.CCFrame[1], frame.CCFrame[2], frame.CCFrame[3]) + self.MapOffset
+            local nextPos = Vector3.new(nextFrame.CCFrame[1], nextFrame.CCFrame[2], nextFrame.CCFrame[3]) + self.MapOffset
+            
+            part.CFrame = CFrame.new(pos, nextPos)
+            part.Transparency = 0.35
+        else
+            part.Transparency = 1
+        end
+    end
+end
+
+-- // PRE-INDEX TAKEOFF NODES & 1-STUD RADIUS GROUND CIRCLES //
+function VisualHUD:PreIndexJumpNodes()
+    self.JumpNodes = {}
+    self.JumpVisualFolder:ClearAllChildren()
+    
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = { LocalPlayer.Character, self.JumpVisualFolder }
+    
+    local inJumpChain = false
+    
+    for i = 1, #self.TASData do
+        local currF = self.TASData[i]
+        local anim = currF.AAnimation and currF.AAnimation[1] or ""
+        local isJumpAnim = (anim == "jump" or anim == "vault" or anim == "spring")
+        
+        if isJumpAnim then
+            if not inJumpChain then
+                inJumpChain = true
+                local pos = Vector3.new(currF.CCFrame[1], currF.CCFrame[2], currF.CCFrame[3]) + self.MapOffset
+                table.insert(self.JumpNodes, pos)
+                
+                local rayResult = workspace:Raycast(pos + Vector3.new(0, 3, 0), Vector3.new(0, -10, 0), rayParams)
+                local groundPos = rayResult and rayResult.Position or pos
+                
+                local circle = Instance.new("Part")
+                circle.Name = "JumpCircle"
+                circle.Size = Vector3.new(0.02, JUMP_CIRCLE_RADIUS * 2, JUMP_CIRCLE_RADIUS * 2)
+                circle.Anchored = true
+                circle.CanCollide = false
+                circle.Material = Enum.Material.Neon
+                circle.Color = Color3.fromRGB(255, 30, 30)
+                circle.Shape = Enum.PartType.Cylinder
+                circle.CFrame = CFrame.new(groundPos + Vector3.new(0, 0.01, 0)) * CFrame.Angles(0, 0, math.rad(90))
+                circle.Parent = self.JumpVisualFolder
+            end
+        else
+            inJumpChain = false
+        end
+    end
+end
+
+-- // PERSISTENT SOLID GUI //
+function VisualHUD:InitializeGUI()
+    local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+    
+    self.ScreenGui = Instance.new("ScreenGui")
+    self.ScreenGui.Name = "TAS_Visual_HUD"
+    self.ScreenGui.ResetOnSpawn = false
+    self.ScreenGui.Parent = PlayerGui
+    
+    local Frame = Instance.new("Frame", self.ScreenGui)
+    Frame.Size = UDim2.new(0, 240, 0, 160)
+    Frame.Position = UDim2.new(0.015, 0, 0.25, 0)
+    Frame.BackgroundColor3 = Color3.fromRGB(20, 22, 30)
+    Frame.BackgroundTransparency = 0.15
+    Frame.BorderSizePixel = 0
+    Instance.new("UICorner", Frame).CornerRadius = UDim.new(0, 10)
+    
+    local Title = Instance.new("TextLabel", Frame)
+    Title.Size = UDim2.new(1, 0, 0, 32)
+    Title.BackgroundColor3 = Color3.fromRGB(30, 35, 50)
+    Title.Text = "  FE2 Path & Jump HUD"
+    Title.TextColor3 = Color3.fromRGB(0, 220, 255)
+    Title.Font = Enum.Font.SourceSansBold
+    Title.TextSize = 15
+    Title.TextXAlignment = Enum.TextXAlignment.Left
+    Instance.new("UICorner", Title).CornerRadius = UDim.new(0, 10)
+    
+    self.InfoLabel = Instance.new("TextLabel", Frame)
+    self.InfoLabel.Size = UDim2.new(0.9, 0, 0.7, 0)
+    self.InfoLabel.Position = UDim2.new(0.05, 0, 0.24, 0)
+    self.InfoLabel.BackgroundTransparency = 1
+    self.InfoLabel.TextColor3 = Color3.fromRGB(200, 205, 220)
+    self.InfoLabel.Font = Enum.Font.SourceSans
+    self.InfoLabel.TextSize = 13
+    self.InfoLabel.TextYAlignment = Enum.TextYAlignment.Top
+    self.InfoLabel.TextXAlignment = Enum.TextXAlignment.Left
+    self.InfoLabel.TextWrapped = true
+    
+    self:UpdateUI("Waiting for elevator...")
+    self:BindInputs()
+end
+
+function VisualHUD:UpdateUI(mapInfo)
+    self.InfoLabel.Text = string.format(
+        "Map: %s\n\n[V] - Toggle Path Arrows: %s\n[B] - Toggle Jump Circles: %s\n\nFollow the green arrows and jump on the red 1-stud floor circles!",
+        mapInfo or (self.MapName or "Active"),
+        self.PathGuideEnabled and "ON" or "OFF",
+        self.JumpCirclesEnabled and "ON" or "OFF"
+    )
+end
+
+function VisualHUD:BindInputs()
+    table.insert(self.Connections, UserInputService.InputBegan:Connect(function(input, gpe)
+        if gpe then return end
+        
+        if input.KeyCode == Enum.KeyCode.V then
+            self.PathGuideEnabled = not self.PathGuideEnabled
+            self:UpdateUI()
+            
+        elseif input.KeyCode == Enum.KeyCode.B then
+            self.JumpCirclesEnabled = not self.JumpCirclesEnabled
+            if self.JumpVisualFolder then
+                for _, c in ipairs(self.JumpVisualFolder:GetChildren()) do
+                    c.Transparency = self.JumpCirclesEnabled and 0 or 1
+                end
+            end
+            self:UpdateUI()
+        end
+    end))
+end
+
+-- // CONTINUOUS MAP LOOP ENGINE //
+function VisualHUD:StartContinuousLoop()
+    task.spawn(function()
+        while not self.IsCleanedUp do
+            self:ClearMapData()
+            self:UpdateUI("Waiting for elevator...")
+            
+            -- Step 1: Wait for elevator entry
+            local Map = nil
+            local ConditionsMet = false
+            self:Log("Step into the elevator to start...", Color3.fromRGB(255, 170, 0))
+            
+            repeat
+                task.wait(0.2)
+                local Root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if Root then
+                    local Dist = (Root.Position - LIFT_POSITION).Magnitude
+                    if Dist <= 30 or Dist > 800 then ConditionsMet = true end
+                end
+            until ConditionsMet or self.IsCleanedUp
+            
+            if self.IsCleanedUp then break end
+            self:Log("Elevator entered! Waiting for map...", Color3.fromRGB(150, 150, 255))
+            
+            while ConditionsMet and not Map and not self.IsCleanedUp do
+                task.wait(0.1)
+                local FoundMap = Multiplayer:FindFirstChild("NewMap") or Multiplayer:FindFirstChild("Map")
+                if FoundMap then Map = FoundMap; break end
+                
+                local Root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if Root then
+                    local Dist = (Root.Position - LIFT_POSITION).Magnitude
+                    if Dist > 30 and Dist < 800 then
+                        self:Log("You left the elevator! Pausing...", Color3.fromRGB(255, 170, 0))
+                        ConditionsMet = false
+                    end
+                end
+            end
+
+            if self.IsCleanedUp or not Map then break end
+
+            -- Step 2: Fetch TAS file for loaded map
+            local realMapName = Map:WaitForChild('Settings'):GetAttribute("MapName")
+            local mapName = HttpService:UrlEncode(realMapName)
+            self.MapName = realMapName
+            
+            local rawJSON = nil
+            local targetPath = "Flood-GUI/TAS FILES/" .. realMapName .. ".json"
+
+            if isfolder and isfile and isfolder("Flood-GUI/TAS FILES") and isfile(targetPath) then
+                rawJSON = readfile(targetPath)
+            else
+                local success, res = pcall(function()
+                    return game:HttpGet("https://raw.githubusercontent.com/tomatotxt/Flood-GUI/refs/heads/testing/TAS%20FILES/" .. mapName .. ".json")
+                end)
+                if success and #res > 50 then rawJSON = res end
+            end
+
+            if not rawJSON then
+                self:Log("No route data found for '" .. realMapName .. "'", Color3.fromRGB(255, 60, 60))
+                self:UpdateUI(realMapName .. " (No Data)")
+                repeat task.wait(1) until not Map:IsDescendantOf(workspace) or self.IsCleanedUp
+            else
+                local decodeSuccess, parsedTAS = pcall(function() return HttpService:JSONDecode(rawJSON) end)
+                if decodeSuccess and parsedTAS then
+                    self.TASData = parsedTAS
+                    
+                    repeat task.wait() until Map.Name == "Map" or self.IsCleanedUp
+                    if self.IsCleanedUp then break end
+
+                    local SpawnPoint = nil
+                    for _, v in ipairs(Map:GetChildren()) do
+                        if v.Name == "Part" then
+                            local c; c = v:GetPropertyChangedSignal("Rotation"):Connect(function() c:Disconnect(); SpawnPoint = v end)
+                        end
+                    end
+
+                    local t = 0
+                    repeat 
+                        task.wait(0.1); t = t + 0.1
+                        if not SpawnPoint then SpawnPoint = Map:FindFirstChild("Spawn", true) end
+                    until SpawnPoint or t > 10 or self.IsCleanedUp
+
+                    if SpawnPoint then
+                        self.MapOffset = SpawnPoint.Position - Vector3.new(0, 1000, 0)
+                        
+                        self:BuildSpatialGrid()
+                        self:PreIndexJumpNodes()
+                        
+                        self:Log(string.format("Loaded '%s' (%d frames, %d jump circles)", realMapName, #self.TASData, #self.JumpNodes), Color3.fromRGB(80, 220, 120))
+                        self:UpdateUI(realMapName)
+                        
+                        local RootPart = LocalPlayer.Character:WaitForChild("HumanoidRootPart", 10)
+                        local Humanoid = LocalPlayer.Character:WaitForChild("Humanoid", 10)
+
+                        while (RootPart.Anchored == true) or (Humanoid.WalkSpeed <= 0) do
+                            if self.IsCleanedUp then break end
+                            task.wait()
+                        end
+
+                        -- Step 3: Run Active Round Loop
+                        self:RunActiveRound(Map)
+                    end
+                end
+            end
+        end
+    end)
+end
+
+-- // ACTIVE ROUND LOOP //
+function VisualHUD:RunActiveRound(Map)
+    local roundActive = true
+    
+    while roundActive and not self.IsCleanedUp do
+        RunService.Heartbeat:Wait()
+        
+        -- Check if map has ended / unloaded from workspace
+        if not Map or not Map:IsDescendantOf(workspace) then
+            roundActive = false
+            break
+        end
+        
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        
+        if root and hum and hum.Health > 0 then
+            local playerPos = root.Position
+            local closestIdx = self:GetClosestFrameIndex(playerPos)
+            
+            self:UpdatePathGuide(closestIdx)
+        end
+    end
+    
+    self:Log("Round completed! Waiting for next elevator...", Color3.fromRGB(80, 220, 120))
+end
+
+-- // CLEANUP & DESTRUCTOR //
+function VisualHUD:Destroy()
+    if self.IsCleanedUp then return end
+    self.IsCleanedUp = true
+    
+    if self.ScreenGui then self.ScreenGui:Destroy() end
+    if self.VisualFolder then self.VisualFolder:Destroy() end
+    if self.JumpVisualFolder then self.JumpVisualFolder:Destroy() end
+    
+    for _, conn in ipairs(self.Connections) do
+        if conn then pcall(function() conn:Disconnect() end) end
+    end
+    self.Connections = {}
+end
+
+-- // START HUD //
+getgenv().TASVisualHUD = VisualHUD.new()
+getgenv().TASVisualHUD:StartContinuousLoop()
